@@ -12,4 +12,5 @@ set(OCCT_TKBO_GTests_FILES
   BOPAlgo_PaveFiller_Test.cxx
   IntTools_FaceFace_Test.cxx
   BOPAlgo_TangentVertexSection_Test.cxx
+  BOPTools_AlgoTools3D_Test.cxx
 )
