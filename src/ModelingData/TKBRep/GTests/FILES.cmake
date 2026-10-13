@@ -64,4 +64,5 @@ set(OCCT_TKBRep_GTests_FILES
   TopoDS_TShape_Test.cxx
   BRepTools_TrsfModification_Test.cxx
   BRepTools_GTrsfModification_Test.cxx
+  BRepTools_WireExplorer_Test.cxx
 )
