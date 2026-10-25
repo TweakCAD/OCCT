@@ -47,6 +47,11 @@
 #include <cmath>
 
 #include <gtest/gtest.h>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepOffsetAPI_MakeOffset.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <gp_Vec.hxx>
 
 TEST(BRepOffsetAPI_MakeThickSolidTest, HollowBox)
 {
@@ -453,4 +458,130 @@ TEST(BRepOffsetAPI_MakeThickSolidTest, PointedAndDimpledPolesOfRevolutionHollow)
     BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
     EXPECT_NEAR(aProps.Mass(), aCase.myVolume, 0.05) << aCase.myDimpled << " " << aCase.myThickness;
   }
+}
+
+namespace
+{
+// Bosses of radius 18 at the corners of a triangle with circumradius 24,
+// joined by their tangent lines, 25 high, with a through hole of radius 13 in each.
+const double THE_BOSS_RADIUS = 18.0;
+const double THE_HOLE_RADIUS = 13.0;
+const double THE_HEIGHT      = 25.0;
+
+const gp_Pnt THE_CENTERS[3] = {gp_Pnt(-12.0 * std::sqrt(3.0), -12.0, 0.0),
+                               gp_Pnt(12.0 * std::sqrt(3.0), -12.0, 0.0),
+                               gp_Pnt(0.0, 24.0, 0.0)};
+
+// Prism of the triangle of centres offset by theRadius (rounded at the corners), height THE_HEIGHT.
+TopoDS_Shape makeRoundedTriangle(const double theRadius)
+{
+  BRepBuilderAPI_MakePolygon aPolygon(THE_CENTERS[0], THE_CENTERS[1], THE_CENTERS[2], true);
+  const TopoDS_Face          aTriangle = BRepBuilderAPI_MakeFace(aPolygon.Wire(), true);
+  BRepOffsetAPI_MakeOffset   anOffset(aTriangle, GeomAbs_Arc);
+  anOffset.Perform(theRadius);
+  const TopoDS_Face aProfile = BRepBuilderAPI_MakeFace(TopoDS::Wire(anOffset.Shape()), true);
+  return BRepPrimAPI_MakePrism(aProfile, gp_Vec(0.0, 0.0, THE_HEIGHT)).Shape();
+}
+
+// theShape minus a cylinder of radius theRadius around each centre, through its height.
+TopoDS_Shape cutCylinders(const TopoDS_Shape& theShape, const double theRadius)
+{
+  TopoDS_Shape aResult = theShape;
+  for (const gp_Pnt& aCenter : THE_CENTERS)
+  {
+    const gp_Ax2 anAxis(aCenter.Translated(gp_Vec(0.0, 0.0, -1.0)), gp::DZ());
+    aResult = BRepAlgoAPI_Cut(aResult,
+                              BRepPrimAPI_MakeCylinder(anAxis, theRadius, THE_HEIGHT + 2.0).Shape())
+                .Shape();
+  }
+  return aResult;
+}
+
+double volumeOf(const TopoDS_Shape& theShape)
+{
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(theShape, aProps);
+  return aProps.Mass();
+}
+
+int nbSolids(const TopoDS_Shape& theShape)
+{
+  int aNb = 0;
+  for (TopExp_Explorer anExp(theShape, TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    ++aNb;
+  }
+  return aNb;
+}
+
+// The bosses minus the pocket the shell leaves: the triangle offset by the boss radius
+// minus the thickness, outside the hole walls thickened by the thickness.
+double expectedShellVolume(const TopoDS_Shape& theSolid, const double theThickness)
+{
+  const TopoDS_Shape aPocket = cutCylinders(makeRoundedTriangle(THE_BOSS_RADIUS - theThickness),
+                                            THE_HOLE_RADIUS + theThickness);
+  return volumeOf(theSolid) - volumeOf(aPocket);
+}
+
+// Shells the bosses with their top and bottom faces removed, and checks the result. Without
+// those faces, the outer wall and the wall of each hole share no edge.
+void checkShellOpenAtBothEnds(const TopoDS_Shape& theSolid,
+                              const double        theThickness,
+                              const bool          theIntersection,
+                              const int           theNbSolids)
+{
+  SCOPED_TRACE(testing::Message() << "thickness " << theThickness << ", intersection "
+                                  << theIntersection);
+  NCollection_List<TopoDS_Shape> aFacesToRemove;
+  for (TopExp_Explorer anExp(theSolid, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Face&        aFace = TopoDS::Face(anExp.Current());
+    const BRepAdaptor_Surface aSurf(aFace);
+    if (aSurf.GetType() == GeomAbs_Plane
+        && aSurf.Plane().Axis().Direction().IsParallel(gp::DZ(), Precision::Angular()))
+    {
+      aFacesToRemove.Append(aFace);
+    }
+  }
+  ASSERT_EQ(aFacesToRemove.Extent(), 2);
+
+  BRepOffsetAPI_MakeThickSolid aMaker;
+  aMaker.MakeThickSolidByJoin(theSolid,
+                              aFacesToRemove,
+                              -theThickness,
+                              1.e-3,
+                              BRepOffset_Skin,
+                              theIntersection);
+  ASSERT_TRUE(aMaker.IsDone());
+  const TopoDS_Shape& aResult = aMaker.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+  EXPECT_EQ(nbSolids(aResult), theNbSolids);
+  EXPECT_NEAR(volumeOf(aResult), expectedShellVolume(theSolid, theThickness), 1.e-3);
+}
+} // namespace
+
+// Below half the wall between a hole and the outside (5), the wall of each hole
+// and the outer wall stay apart: the result is four solids.
+TEST(BRepOffsetAPI_MakeThickSolidTest, OpenAtBothEnds_WallsApart)
+{
+  const TopoDS_Shape aSolid = cutCylinders(makeRoundedTriangle(THE_BOSS_RADIUS), THE_HOLE_RADIUS);
+  ASSERT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+
+  for (const double aThickness : {1.0, 2.0})
+  {
+    for (const bool anIntersection : {false, true})
+    {
+      checkShellOpenAtBothEnds(aSolid, aThickness, anIntersection, 4);
+    }
+  }
+}
+
+// Above it, each hole's wall merges with the outer wall: one solid, with three
+// pockets between the holes. The offset walls cross, so this needs the intersection mode.
+TEST(BRepOffsetAPI_MakeThickSolidTest, OpenAtBothEnds_WallsMerge)
+{
+  const TopoDS_Shape aSolid = cutCylinders(makeRoundedTriangle(THE_BOSS_RADIUS), THE_HOLE_RADIUS);
+  ASSERT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+
+  checkShellOpenAtBothEnds(aSolid, 3.0, true, 1);
 }
