@@ -15,6 +15,7 @@
 // commercial license or contractual agreement.
 
 #include <BRepTools_NurbsConvertModification.hxx>
+#include <Adaptor3d_CurveOnSurface.hxx>
 
 #include <BRep_GCurve.hxx>
 #include <BRep_TEdge.hxx>
@@ -40,8 +41,10 @@
 #include <GeomAdaptor_Curve.hxx>
 #include <GeomAdaptor_Surface.hxx>
 #include <GeomConvert.hxx>
+#include <GeomLib_CheckCurveOnSurface.hxx>
 #include <gp_GTrsf2d.hxx>
 #include <gp_Pnt.hxx>
+#include <Precision.hxx>
 #include <ProjLib_ComputeApprox.hxx>
 #include <ProjLib_ComputeApproxOnPolarSurface.hxx>
 #include <Standard_Type.hxx>
@@ -73,6 +76,64 @@ static void GeomLib_ChangeVBounds(occ::handle<Geom_BSplineSurface>& aSurface,
   NCollection_Array1<double> knots(aSurface->VKnots());
   BSplCLib::Reparametrize(newV1, newV2, knots);
   aSurface->SetVKnots(knots);
+}
+
+// Largest distance between theC3d and theC2d on theSurf over [theFirst, theLast], or infinity
+// when it cannot be measured.
+static double curveOnSurfaceDeviation(const occ::handle<Geom_Curve>&   theC3d,
+                                      const occ::handle<Geom2d_Curve>& theC2d,
+                                      const occ::handle<Geom_Surface>& theSurf,
+                                      const double                     theFirst,
+                                      const double                     theLast)
+{
+  if (theC3d.IsNull() || theC2d.IsNull() || theSurf.IsNull())
+  {
+    return Precision::Infinite();
+  }
+  double aFirst = theFirst, aLast = theLast;
+  if (!theC3d->IsPeriodic())
+  {
+    aFirst = std::max(aFirst, theC3d->FirstParameter());
+    aLast  = std::min(aLast, theC3d->LastParameter());
+  }
+  if (!theC2d->IsPeriodic())
+  {
+    aFirst = std::max(aFirst, theC2d->FirstParameter());
+    aLast  = std::min(aLast, theC2d->LastParameter());
+  }
+  if (aLast - aFirst < Precision::PConfusion())
+  {
+    return Precision::Infinite();
+  }
+  const occ::handle<Adaptor3d_Curve> aCurve = new GeomAdaptor_Curve(theC3d, aFirst, aLast);
+  const occ::handle<Adaptor3d_CurveOnSurface> aCurveOnSurf =
+    new Adaptor3d_CurveOnSurface(new Geom2dAdaptor_Curve(theC2d, aFirst, aLast),
+                                 new GeomAdaptor_Surface(theSurf));
+  GeomLib_CheckCurveOnSurface aCheck(aCurve);
+  aCheck.Perform(aCurveOnSurf);
+  return aCheck.IsDone() ? aCheck.MaxDistance() : Precision::Infinite();
+}
+
+// The edge's own pcurve as a BSpline when it lies on the new surface closer to the 3D curve than
+// the projected pcurve does, else null. A conversion that approximates the surface keeps its
+// parametrization, so the old pcurves stay exact up to the approximation, while a projection
+// onto a closed surface that is not periodic can carry a seam across to the other side.
+static occ::handle<Geom2d_Curve> betterOldPCurve(const occ::handle<Geom2d_Curve>& theOld,
+                                                 const occ::handle<Geom2d_Curve>& theProjected,
+                                                 const occ::handle<Geom_Curve>&   theC3d,
+                                                 const occ::handle<Geom_Surface>& theSurf,
+                                                 const double                     theFirst,
+                                                 const double                     theLast)
+{
+  if (theOld.IsNull())
+  {
+    return occ::handle<Geom2d_Curve>();
+  }
+  occ::handle<Geom2d_Curve> anOld = Geom2dConvert::CurveToBSplineCurve(theOld);
+  const double anOldDev = curveOnSurfaceDeviation(theC3d, anOld, theSurf, theFirst, theLast);
+  const double aProjDev =
+    curveOnSurfaceDeviation(theC3d, theProjected, theSurf, theFirst, theLast);
+  return anOldDev < aProjDev ? anOld : occ::handle<Geom2d_Curve>();
 }
 
 // find 3D curve from theEdge in theMap, and return the transformed curve or NULL
@@ -887,8 +948,18 @@ bool BRepTools_NurbsConvertModification::NewCurve2d(const TopoDS_Edge&         E
 
       if (ProjOnCurve.IsDone())
       {
-        Curve2d = ProjOnCurve.BSpline();
-        mylcu.Append(ProjOnCurve.Curve2d());
+        Curve2d                             = ProjOnCurve.BSpline();
+        occ::handle<Geom2d_Curve> aCurveBis = ProjOnCurve.Curve2d();
+        // Keep both seam pcurves of the edge when each fits the new surface better.
+        occ::handle<Geom2d_Curve> anOld = betterOldPCurve(C2d, Curve2d, C3d, S, f3d, l3d);
+        occ::handle<Geom2d_Curve> anOldBis =
+          betterOldPCurve(C2dBis, aCurveBis, C3d, S, f3d, l3d);
+        if (!anOld.IsNull() && !anOldBis.IsNull())
+        {
+          Curve2d   = anOld;
+          aCurveBis = anOldBis;
+        }
+        mylcu.Append(aCurveBis);
         double newTol = BRepTools::EvalAndUpdateTol(newE, C3d, Curve2d, S, f3d, l3d);
         if (newTol > Tol)
         {
