@@ -431,6 +431,10 @@ static void reportOffsetState(Draw_Interpretor& theCommands, const BRepOffset_Er
       theCommands << "ERROR. Mixed connectivity of faces.";
       break;
     }
+    case BRepOffset_FaceOffsetReversed: {
+      theCommands << "ERROR. The offset turns a face inside out.";
+      break;
+    }
     default: {
       theCommands << "ERROR. offsetperform operation not done.";
       break;

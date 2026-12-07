@@ -1224,6 +1224,14 @@ void BRepOffset_MakeOffset::MakeOffsetFaces(
     const TopoDS_Face& aF = TopoDS::Face(aItLF.Value());
     aCurOffset            = myFaceOffset.IsBound(aF) ? myFaceOffset(aF) : myOffset;
     BRepOffset_Offset              OF(aF, aCurOffset, ShapeTgt, OffsetOutside, myJoin);
+    // A face whose offset is turned inside out or collapsed would have to vanish from the
+    // result. Neither join removes such a face and closes the gap between its neighbours, so the
+    // offset is refused instead of building on the reversed face.
+    if (OF.Status() == BRepOffset_Reversed || OF.Status() == BRepOffset_Degenerated)
+    {
+      myError = BRepOffset_FaceOffsetReversed;
+      return;
+    }
     NCollection_List<TopoDS_Shape> Let;
     myAnalyse.Edges(aF, ChFiDS_Tangential, Let);
     NCollection_List<TopoDS_Shape>::Iterator itl(Let);
@@ -1332,6 +1340,10 @@ void BRepOffset_MakeOffset::BuildOffsetByInter(const Message_ProgressRange& theR
   //--------------------------------------------------------
   NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher> MapSF;
   MakeOffsetFaces(MapSF, aPSOuter.Next(aSteps(BuildOffsetByInter_MakeOffsetFaces)));
+  if (myError != BRepOffset_NoError)
+  {
+    return;
+  }
   if (!aPSOuter.More())
   {
     myError = BRepOffset_UserBreak;

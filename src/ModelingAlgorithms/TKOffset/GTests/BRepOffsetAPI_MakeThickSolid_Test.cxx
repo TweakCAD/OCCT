@@ -23,6 +23,7 @@
 #include <BRepOffset_Analyse.hxx>
 #include <BRepOffset_Interval.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <GProp_GProps.hxx>
@@ -250,11 +251,72 @@ TEST(BRepOffsetAPI_MakeThickSolidTest, NearlyTangentEdgeIsIntersected)
   EXPECT_NEAR(aProps.Mass(), 81928.71, 2.0);
 }
 
+// A cylinder of radius 10, open at its top, hollowed inward. A wall thinner than the radius
+// builds; a thicker one would turn the offset of the cylindrical face inside out (a cylinder of
+// radius t - 10 on the far side of the axis), which is refused with either join.
+TEST(BRepOffsetAPI_MakeThickSolidTest, WallThickerThanRadiusIsRefused)
+{
+  const TopoDS_Shape aCylinder = BRepPrimAPI_MakeCylinder(10.0, 20.0).Shape();
+  NCollection_List<TopoDS_Shape> aFacesToRemove;
+  for (TopExp_Explorer anExp(aCylinder, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    BRepAdaptor_Surface aSurf(TopoDS::Face(anExp.Current()));
+    if (aSurf.GetType() == GeomAbs_Plane && aSurf.Plane().Location().Z() > 10.0)
+    {
+      aFacesToRemove.Append(anExp.Current());
+    }
+  }
+  ASSERT_EQ(aFacesToRemove.Extent(), 1);
+
+  for (const GeomAbs_JoinType aJoin : {GeomAbs_Arc, GeomAbs_Intersection})
+  {
+    for (const double aThickness : {2.0, 9.9})
+    {
+      BRepOffsetAPI_MakeThickSolid aMaker;
+      aMaker.MakeThickSolidByJoin(aCylinder,
+                                  aFacesToRemove,
+                                  -aThickness,
+                                  1.e-3,
+                                  BRepOffset_Skin,
+                                  false,
+                                  false,
+                                  aJoin);
+      aMaker.Build();
+      ASSERT_TRUE(aMaker.IsDone()) << aJoin << " " << aThickness;
+      EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid()) << aJoin << " " << aThickness;
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
+      const double anInner = 10.0 - aThickness;
+      EXPECT_NEAR(aProps.Mass(),
+                  M_PI * (100.0 * 20.0 - anInner * anInner * (20.0 - aThickness)),
+                  1.e-6)
+        << aJoin << " " << aThickness;
+    }
+
+    for (const double aThickness : {10.01, 11.0, 15.0, 25.0})
+    {
+      BRepOffsetAPI_MakeThickSolid aMaker;
+      aMaker.MakeThickSolidByJoin(aCylinder,
+                                  aFacesToRemove,
+                                  -aThickness,
+                                  1.e-3,
+                                  BRepOffset_Skin,
+                                  false,
+                                  false,
+                                  aJoin);
+      aMaker.Build();
+      EXPECT_FALSE(aMaker.IsDone()) << aJoin << " " << aThickness;
+      EXPECT_EQ(aMaker.MakeOffset().Error(), BRepOffset_FaceOffsetReversed)
+        << aJoin << " " << aThickness;
+    }
+  }
+}
+
 // A loft from a 70 x 60 rectangle with R8 corners to a circle of diameter 40, 100 above. Its side
 // faces meet tangentially where the sections are smooth and at a few degrees in between, so their
 // offsets touch along part of each seam and cannot be intersected along it. The seams are
-// classified at 0.1 rad, as for any offset distance; the offset's own angle is for faces that
-// meet at an angle all along their edge.
+// classified as at 0.1 rad, whatever the offset distance, and the loft hollows as it would with
+// that angle (the faces that meet at an angle all along their edge use the offset's own angle).
 TEST(BRepOffsetAPI_MakeThickSolidTest, PartlyTangentLoftSeamsStayTangent)
 {
   // The rounded rectangle in the plane y = 0, centred on the y axis. Corner i covers the

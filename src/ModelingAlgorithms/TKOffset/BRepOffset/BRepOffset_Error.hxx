@@ -29,8 +29,11 @@ enum BRepOffset_Error
   BRepOffset_CannotFuseVertices, //!< exception while fuse vertices
   BRepOffset_CannotExtentEdge,   //!< exception while extent edges
   BRepOffset_UserBreak,          //!< user break
-  BRepOffset_MixedConnectivity   //!< Different connectivity of faces along edge: partially C0 and
+  BRepOffset_MixedConnectivity,  //!< Different connectivity of faces along edge: partially C0 and
                                  //!< tangent
+  BRepOffset_FaceOffsetReversed  //!< The offset turns a face inside out or collapses it (it exceeds
+                                 //!< the face's radius of curvature), which joins by intersection
+                                 //!< cannot resolve
 };
 
 #endif // _BRepOffset_Error_HeaderFile
