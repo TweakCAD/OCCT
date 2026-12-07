@@ -26,11 +26,13 @@
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <GeomAPI_Interpolate.hxx>
 #include <GProp_GProps.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
 #include <NCollection_Array1.hxx>
+#include <NCollection_HArray1.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -366,4 +368,89 @@ TEST(BRepOffsetAPI_MakeThickSolidTest, PartlyTangentLoftSeamsStayTangent)
   const int aNbAt01 = aNbTangent(0.1);
   EXPECT_GT(aNbAt01, 0);
   EXPECT_EQ(aNbTangent(anOffsetAngle), aNbAt01);
+}
+
+// Revolved profiles whose spline meets the axis at an angle, so the face of revolution ends in a
+// pole that is not smooth: the Y axis 0..70, a lip to x 5, a neck down to y 55.96 and a spline
+// back to the origin, revolved about Y, hollowed through its top. Coming down into the origin the
+// pole is pointed, and the offset into the body crosses the axis before the face's own pole;
+// rising into it (one more point below the axis's end) the pole is dimpled, and that offset stops
+// short of the axis. Offsets out of the body do the opposite. Each builds a valid wall.
+TEST(BRepOffsetAPI_MakeThickSolidTest, PointedAndDimpledPolesOfRevolutionHollow)
+{
+  const auto aMakeBody = [](const bool theDimpled) {
+    const double aPts[6][2] = {{5.0, 55.95608922829472},
+                               {19.499849276526945, 37.86927250803784},
+                               {25.0, 25.0},
+                               {16.673784163986817, 7.630375803858372},
+                               {8.0, -0.4},
+                               {0.0, 0.0}};
+    occ::handle<NCollection_HArray1<gp_Pnt>> aSplinePts =
+      new NCollection_HArray1<gp_Pnt>(1, theDimpled ? 6 : 5);
+    for (int i = 0, k = 1; i < 6; ++i)
+    {
+      if (theDimpled || i != 4)
+      {
+        aSplinePts->SetValue(k++, gp_Pnt(aPts[i][0], aPts[i][1], 0.0));
+      }
+    }
+    GeomAPI_Interpolate anInterp(aSplinePts, false, 1.0e-6);
+    anInterp.Perform();
+    BRepBuilderAPI_MakeWire aProfile;
+    aProfile.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(0.0, 70.0, 0.0)).Edge());
+    aProfile.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 70.0, 0.0), gp_Pnt(5.0, 70.0, 0.0)).Edge());
+    aProfile.Add(
+      BRepBuilderAPI_MakeEdge(gp_Pnt(5.0, 70.0, 0.0), gp_Pnt(5.0, aPts[0][1], 0.0)).Edge());
+    aProfile.Add(BRepBuilderAPI_MakeEdge(anInterp.Curve()).Edge());
+    return BRepPrimAPI_MakeRevol(BRepBuilderAPI_MakeFace(aProfile.Wire()).Face(),
+                                 gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 1.0, 0.0)))
+      .Shape();
+  };
+
+  // Thickness (into the body when positive) and the wall's volume, per profile.
+  struct Case
+  {
+    bool   myDimpled;
+    double myThickness;
+    double myVolume;
+  };
+  const Case aCases[] = {{false, 0.2, 1597.463},
+                         {false, 0.6, 4717.057},
+                         {false, 1.2, 9197.432},
+                         {false, -1.2, 10162.416},
+                         {true, 0.2, 1604.921},
+                         {true, 0.6, 4749.591},
+                         {true, 1.2, 9267.766},
+                         {true, -1.2, 10243.922}};
+  for (const Case& aCase : aCases)
+  {
+    const TopoDS_Shape             aBody = aMakeBody(aCase.myDimpled);
+    NCollection_List<TopoDS_Shape> aFacesToRemove;
+    for (TopExp_Explorer anExp(aBody, TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      BRepAdaptor_Surface aSurf(TopoDS::Face(anExp.Current()));
+      if (aSurf.GetType() == GeomAbs_Plane && aSurf.Plane().Location().Y() > 69.9)
+      {
+        aFacesToRemove.Append(anExp.Current());
+      }
+    }
+    ASSERT_EQ(aFacesToRemove.Extent(), 1);
+
+    BRepOffsetAPI_MakeThickSolid aMaker;
+    EXPECT_NO_THROW(aMaker.MakeThickSolidByJoin(aBody,
+                                                aFacesToRemove,
+                                                -aCase.myThickness,
+                                                1.e-3,
+                                                BRepOffset_Skin,
+                                                false,
+                                                false,
+                                                GeomAbs_Intersection))
+      << aCase.myDimpled << " " << aCase.myThickness;
+    ASSERT_TRUE(aMaker.IsDone()) << aCase.myDimpled << " " << aCase.myThickness;
+    EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid())
+      << aCase.myDimpled << " " << aCase.myThickness;
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
+    EXPECT_NEAR(aProps.Mass(), aCase.myVolume, 0.05) << aCase.myDimpled << " " << aCase.myThickness;
+  }
 }

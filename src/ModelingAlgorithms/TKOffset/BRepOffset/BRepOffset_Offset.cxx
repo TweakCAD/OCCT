@@ -183,6 +183,26 @@ static void UpdateEdge(const TopoDS_Edge&               E,
 }
 
 //=======================================================================
+// function : StopsShortOfApex
+// purpose  : Whether the offset of a face that ends at a pole stops short of
+//            the pole's axis, rather than crossing it. <theEnd> is the end
+//            of the offset iso at the pole, <theDir> the iso's direction of
+//            increasing parameter there, and <theNearest> the point of the
+//            iso's tangent line nearest the axis. <theAtLast> tells whether
+//            the pole is at the last parameter of the iso. A pointed pole
+//            offset into its body crosses the axis, a dimpled one stops short
+//            of it, and the other way round for an offset out of the body.
+//=======================================================================
+static bool StopsShortOfApex(const gp_Pnt& theEnd,
+                             const gp_Vec& theDir,
+                             const gp_Pnt& theNearest,
+                             const bool    theAtLast)
+{
+  const double aBeyond = gp_Vec(theEnd, theNearest).Dot(theDir);
+  return theAtLast ? aBeyond > 0. : aBeyond < 0.;
+}
+
+//=======================================================================
 // function : ComputeCurve3d
 // purpose  : Particular case of Curve On Surface.
 //=======================================================================
@@ -654,7 +674,9 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            // The offset either stops short of the axis and is extended to it, or crosses it
+            // and is trimmed there; which one depends on how the face meets the axis.
+            if (StopsShortOfApex(Pfirst, DirGeneratrix, Pint1, false))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -695,7 +717,9 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            // The offset either stops short of the axis and is extended to it, or crosses it
+            // and is trimmed there; which one depends on how the face meets the axis.
+            if (StopsShortOfApex(Pfirst, DirGeneratrix, Pint1, true))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -736,7 +760,9 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            // The offset either stops short of the axis and is extended to it, or crosses it
+            // and is trimmed there; which one depends on how the face meets the axis.
+            if (StopsShortOfApex(Pfirst, DirGeneratrix, Pint1, false))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -779,7 +805,9 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            // The offset either stops short of the axis and is extended to it, or crosses it
+            // and is trimmed there; which one depends on how the face meets the axis.
+            if (StopsShortOfApex(Pfirst, DirGeneratrix, Pint1, true))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -1041,8 +1069,9 @@ void BRepOffset_Offset::Init(
           if (!BRep_Tool::Degenerated(E) && TheSurf->IsUClosed())
           {
             TopoDS_Shape              aLocalShapeReversedE = E.Reversed();
-            occ::handle<Geom2d_Curve> C2d_1 =
-              BRep_Tool::CurveOnSurface(TopoDS::Edge(aLocalShapeReversedE), CurFace, f, l);
+            double                    aFirstOld, aLastOld;
+            occ::handle<Geom2d_Curve> C2d_1 = BRep_Tool::CurveOnSurface(
+              TopoDS::Edge(aLocalShapeReversedE), CurFace, aFirstOld, aLastOld);
             P2d1 = C2d_1->Value(BRep_Tool::Parameter(V1, E, CurFace));
             P2d2 = C2d_1->Value(BRep_Tool::Parameter(V2, E, CurFace));
             if (VonDegen.Contains(V1))
@@ -1062,6 +1091,9 @@ void BRepOffset_Offset::Init(
             {
               UpdateEdge(OE, C2d_1, C2d, myFace, BRep_Tool::Tolerance(E));
             }
+            // Replacing the pcurves gives the seam the unbounded range of the lines; both run
+            // from vstart to vend over the same length, the range set above.
+            myBuilder.Range(OE, myFace, f, l);
           }
           /*
           if (!BRep_Tool::Degenerated(E))
