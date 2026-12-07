@@ -14,15 +14,19 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <Geom_BSplineSurface.hxx>
 #include <Geom_Circle.hxx>
 #include <Geom_ConicalSurface.hxx>
+#include <Geom_Plane.hxx>
 #include <Geom_RectangularTrimmedSurface.hxx>
 #include <Geom_SurfaceOfLinearExtrusion.hxx>
 #include <GeomAPI_IntSS.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Array2.hxx>
@@ -3630,4 +3634,53 @@ TEST(GeomAPI_IntSSTest, OCC23972_TwoConesIntersection)
 
     ASSERT_GT(aU2 - aU1, 1.0e-20) << "Degenerate parameter range for curve " << anIdx;
   }
+}
+
+// A plane holding one edge of a bilinear (ruled) surface whose other edge crosses the plane.
+// The intersection is that edge and the ruling through the crossing point; the two meet on the
+// edge, where the intersection is singular. Both must be returned.
+TEST(GeomAPI_IntSSTest, PlaneHoldingEdgeOfRuledSurfaceAlsoCutsTheRuling)
+{
+  // The bottom edge runs along x at z = -10; the top edge, 60 above, is the matching side of
+  // a 40 x 20 rectangle turned 45 degrees, so it crosses z = -10.
+  const double               aC = std::cos(M_PI / 4.0), aS = std::sin(M_PI / 4.0);
+  NCollection_Array2<gp_Pnt> aPoles(1, 2, 1, 2);
+  aPoles(1, 1) = gp_Pnt(-20.0, 0.0, -10.0);
+  aPoles(2, 1) = gp_Pnt(20.0, 0.0, -10.0);
+  aPoles(1, 2) = gp_Pnt(-20.0 * aC + 10.0 * aS, 60.0, -20.0 * aS - 10.0 * aC);
+  aPoles(2, 2) = gp_Pnt(20.0 * aC + 10.0 * aS, 60.0, 20.0 * aS - 10.0 * aC);
+  NCollection_Array1<double> aKnots(1, 2);
+  NCollection_Array1<int>    aMults(1, 2);
+  aKnots(1) = 0.0;
+  aKnots(2) = 1.0;
+  aMults(1) = 2;
+  aMults(2) = 2;
+  const occ::handle<Geom_Surface> aRuled =
+    new Geom_BSplineSurface(aPoles, aKnots, aKnots, aMults, aMults, 1, 1);
+  const occ::handle<Geom_Surface> aPlane =
+    new Geom_Plane(gp_Pln(gp_Pnt(0.0, 0.0, -10.0), gp_Dir(0.0, 0.0, 1.0)));
+
+  // The ruling at the parameter where the top edge reaches z = -10.
+  const double aT      = (-10.0 - aPoles(1, 2).Z()) / (aPoles(2, 2).Z() - aPoles(1, 2).Z());
+  const gp_Pnt aBottom = aPoles(1, 1).XYZ() * (1.0 - aT) + aPoles(2, 1).XYZ() * aT;
+  const gp_Pnt aTop    = aPoles(1, 2).XYZ() * (1.0 - aT) + aPoles(2, 2).XYZ() * aT;
+
+  GeomAPI_IntSS anInter(aPlane, aRuled, 1.0e-7);
+  ASSERT_TRUE(anInter.IsDone());
+  ASSERT_EQ(anInter.NbLines(), 2);
+  bool hasEdge = false, hasRuling = false;
+  for (int anIdx = 1; anIdx <= anInter.NbLines(); ++anIdx)
+  {
+    const occ::handle<Geom_Curve>& aCurve = anInter.Line(anIdx);
+    const gp_Pnt aP1 = aCurve->Value(aCurve->FirstParameter());
+    const gp_Pnt aP2 = aCurve->Value(aCurve->LastParameter());
+    const auto   isSegment = [&](const gp_Pnt& theA, const gp_Pnt& theB) {
+      return (aP1.Distance(theA) < 1.0e-6 && aP2.Distance(theB) < 1.0e-6)
+             || (aP1.Distance(theB) < 1.0e-6 && aP2.Distance(theA) < 1.0e-6);
+    };
+    hasEdge   = hasEdge || isSegment(aPoles(1, 1), aPoles(2, 1));
+    hasRuling = hasRuling || isSegment(aBottom, aTop);
+  }
+  EXPECT_TRUE(hasEdge);
+  EXPECT_TRUE(hasRuling);
 }

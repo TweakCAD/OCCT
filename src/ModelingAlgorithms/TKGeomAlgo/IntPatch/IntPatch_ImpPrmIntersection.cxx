@@ -3886,6 +3886,33 @@ bool IsCoincide(IntPatch_TheSurfFunction&              theFunc,
         return false;
       }
     }
+
+    // The samples above also vanish when the line itself runs from aPloc to theArc: a branch
+    // that crosses the restriction (a plane holding one edge of a ruled surface cuts the
+    // ruling through that edge too). A tangent zone lies along theArc, so the function also
+    // stays within tolerance when moving along theArc by as far as aPloc lies from it.
+    const occ::handle<Adaptor3d_Surface>& aPSurf = theFunc.PSurface();
+    math_Matrix                           aDer(1, 1, 1, 2);
+    aX.Value(1) = aUf;
+    aX.Value(2) = aVf;
+    if (!theFunc.Values(aX, aVal, aDer))
+    {
+      return false;
+    }
+    const gp_Dir2d& anArcDir = anArcLin.Direction();
+    gp_Pnt          aPOnLine;
+    gp_Vec          aD1U, aD1V;
+    aPSurf->D1(aUf, aVf, aPOnLine, aD1U, aD1V);
+    const double aSpeed = (aD1U * anArcDir.X() + aD1V * anArcDir.Y()).Magnitude();
+    if (aSpeed > gp::Resolution())
+    {
+      const double aStep     = aPOnLine.Distance(aPSurf->Value(aUl, aVl)) / aSpeed;
+      const double aDerAlong = aDer(1, 1) * anArcDir.X() + aDer(1, 2) * anArcDir.Y();
+      if (std::abs(aDerAlong) * aStep > theToler3D)
+      {
+        return false;
+      }
+    }
   }
 
   return true;

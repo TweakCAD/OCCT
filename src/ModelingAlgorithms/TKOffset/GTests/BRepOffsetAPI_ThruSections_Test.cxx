@@ -11,11 +11,18 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFill_ThruSectionErrorStatus.hxx>
+#include <BRepGProp.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <GProp_GProps.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -29,10 +36,12 @@
 #include <gp_Dir.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Vec.hxx>
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 
 namespace
 {
@@ -134,4 +143,56 @@ TEST(BRepOffsetAPI_ThruSectionsTest, BoundedOpenSectionsBuildFace)
     anExp.Next();
     EXPECT_FALSE(anExp.More());
   }
+}
+
+// A loft between a 40 x 20 rectangle and the same rectangle turned 45 degrees about the loft's
+// axis, 60 above, joined with a 5 mm block standing on the first rectangle. Each side plane of the
+// block holds the bottom edge of a twisted side face of the loft and cuts that face along a
+// ruling too. The block lies in the loft but for slivers at its corners.
+TEST(BRepOffsetAPI_ThruSectionsTest, TwistedLoftJoinsBlockOnItsFirstSection)
+{
+  const auto aRect = [](const double theY, const double theDeg) {
+    const double aR = theDeg * M_PI / 180.0;
+    const double aCorners[4][2] = {{-20.0, -10.0}, {20.0, -10.0}, {20.0, 10.0}, {-20.0, 10.0}};
+    BRepBuilderAPI_MakePolygon aPoly;
+    for (const auto& aC : aCorners)
+    {
+      aPoly.Add(gp_Pnt(aC[0] * std::cos(aR) - aC[1] * std::sin(aR),
+                       theY,
+                       aC[0] * std::sin(aR) + aC[1] * std::cos(aR)));
+    }
+    aPoly.Close();
+    return aPoly.Wire();
+  };
+  const auto aVolume = [](const TopoDS_Shape& theShape) {
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(theShape, aProps, 1.0e-9);
+    return aProps.Mass();
+  };
+
+  BRepOffsetAPI_ThruSections aLoft(true, false);
+  aLoft.AddWire(aRect(0.0, 0.0));
+  aLoft.AddWire(aRect(60.0, 45.0));
+  aLoft.Build();
+  ASSERT_TRUE(aLoft.IsDone());
+  const TopoDS_Shape aBlock =
+    BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aRect(0.0, 0.0)).Face(), gp_Vec(0.0, 5.0, 0.0))
+      .Shape();
+
+  BRepAlgoAPI_Common aCommon(aBlock, aLoft.Shape());
+  ASSERT_TRUE(aCommon.IsDone());
+  BRepAlgoAPI_Fuse aFuse(aBlock, aLoft.Shape());
+  ASSERT_TRUE(aFuse.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(aFuse.Shape()).IsValid());
+  int aNbSolids = 0;
+  for (TopExp_Explorer anExp(aFuse.Shape(), TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    ++aNbSolids;
+  }
+  EXPECT_EQ(aNbSolids, 1);
+
+  const double aLoftVolume = aVolume(aLoft.Shape());
+  EXPECT_NEAR(aLoftVolume, 43313.708, 1.0e-3);
+  EXPECT_NEAR(aVolume(aCommon.Shape()), 3870.857, 1.0e-3);
+  EXPECT_NEAR(aVolume(aFuse.Shape()), aLoftVolume + 4000.0 - aVolume(aCommon.Shape()), 1.0e-3);
 }
