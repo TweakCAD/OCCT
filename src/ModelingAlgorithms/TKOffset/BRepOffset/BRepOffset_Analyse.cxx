@@ -23,7 +23,10 @@
 #include <BRepOffset_Tool.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Tool.hxx>
+#include <Geom2d_Curve.hxx>
 #include <Geom_Curve.hxx>
+#include <Geom_Surface.hxx>
 #include <gp.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
@@ -78,12 +81,104 @@ BRepOffset_Analyse::BRepOffset_Analyse(const TopoDS_Shape& S, const double Angle
 
 //=================================================================================================
 
+//=======================================================================
+// function : MinAngleAlong
+// purpose  : The smallest angle between the normals of two faces along their
+//            common edge, ends included, or a negative value when it cannot
+//            be computed. Sampled, then refined around the smallest sample,
+//            so that faces touching tangentially at a single point along the
+//            edge are found.
+//=======================================================================
+static double MinAngleAlong(const TopoDS_Edge& theEdge,
+                             const TopoDS_Face& theFace1,
+                             const TopoDS_Face& theFace2)
+{
+  if (theFace1.IsSame(theFace2))
+  {
+    return -1.;
+  }
+  double                          aFirst1, aLast1, aFirst2, aLast2;
+  const occ::handle<Geom2d_Curve> aC1 =
+    BRep_Tool::CurveOnSurface(theEdge, theFace1, aFirst1, aLast1);
+  const occ::handle<Geom2d_Curve> aC2 =
+    BRep_Tool::CurveOnSurface(theEdge, theFace2, aFirst2, aLast2);
+  const occ::handle<Geom_Surface> aS1 = BRep_Tool::Surface(theFace1);
+  const occ::handle<Geom_Surface> aS2 = BRep_Tool::Surface(theFace2);
+  if (aC1.IsNull() || aC2.IsNull() || aS1.IsNull() || aS2.IsNull())
+  {
+    return -1.;
+  }
+  // Angle between the normal lines at the edge parameter theT, or a negative value.
+  const auto anAngle = [&](const double theT) {
+    gp_Pnt         aP;
+    gp_Vec         aDU, aDV;
+    const gp_Pnt2d aUV1 = aC1->Value(theT), aUV2 = aC2->Value(theT);
+    aS1->D1(aUV1.X(), aUV1.Y(), aP, aDU, aDV);
+    const gp_Vec aN1 = aDU.Crossed(aDV);
+    aS2->D1(aUV2.X(), aUV2.Y(), aP, aDU, aDV);
+    const gp_Vec aN2 = aDU.Crossed(aDV);
+    if (aN1.Magnitude() <= gp::Resolution() || aN2.Magnitude() <= gp::Resolution())
+    {
+      return -1.;
+    }
+    const double anA = aN1.Angle(aN2);
+    return std::min(anA, M_PI - anA);
+  };
+
+  const int    aNbSamples = 24;
+  const double aStep      = (aLast1 - aFirst1) / aNbSamples;
+  double       aMin = RealLast(), aTMin = 0.;
+  for (int i = 0; i <= aNbSamples; ++i)
+  {
+    const double aT = aFirst1 + i * aStep;
+    const double anA = anAngle(aT);
+    if (anA >= 0. && anA < aMin)
+    {
+      aMin  = anA;
+      aTMin = aT;
+    }
+  }
+  if (aMin == RealLast())
+  {
+    return -1.;
+  }
+  // Golden-section search between the neighbours of the smallest sample.
+  const double aRatio = 0.5 * (std::sqrt(5.) - 1.);
+  double       aA = std::max(aFirst1, aTMin - aStep), aB = std::min(aLast1, aTMin + aStep);
+  for (int anIter = 0; anIter < 40; ++anIter)
+  {
+    const double aT1 = aB - aRatio * (aB - aA), aT2 = aA + aRatio * (aB - aA);
+    const double anA1 = anAngle(aT1), anA2 = anAngle(aT2);
+    if (anA1 < 0. || anA2 < 0.)
+    {
+      break;
+    }
+    aMin = std::min(aMin, std::min(anA1, anA2));
+    if (anA1 < anA2)
+    {
+      aB = aT2;
+    }
+    else
+    {
+      aA = aT1;
+    }
+  }
+  return aMin;
+}
+
+//=================================================================================================
+
 static void EdgeAnalyse(const TopoDS_Edge&                     E,
                         const TopoDS_Face&                     F1,
                         const TopoDS_Face&                     F2,
-                        const double                           SinTol,
+                        const double                           theAngle,
                         NCollection_List<BRepOffset_Interval>& LI)
 {
+  const double SinTol = std::abs(std::sin(theAngle));
+  // Offsets of two faces meeting at an angle a lie a distance of about Offset * a
+  // apart along the edge, so faces count as tangent only within the same angle
+  // that bounds the convex and concave classification below.
+  const double aTangentAngle = std::min(std::abs(theAngle), 0.1);
   double f, l;
   BRep_Tool::Range(E, F1, f, l);
   BRepOffset_Interval I;
@@ -125,7 +220,20 @@ static void EdgeAnalyse(const TopoDS_Edge&                     E,
 
     if (!isMixedConcavity)
     {
-      if (ChFi3d::IsTangentFaces(E, F1, F2)) // weak condition
+      // The offset's own angle is for faces that meet at an angle all along the edge.
+      // Faces tangent within it somewhere along the edge (a loft's seam between a
+      // rounded corner and a circle) have offsets that touch there and cannot be
+      // intersected along the edge, so such an edge is classified at 0.1 rad.
+      double anAngTol = aTangentAngle;
+      if (aTangentAngle < 0.1)
+      {
+        const double aMinAngle = MinAngleAlong(E, F1, F2);
+        if (aMinAngle >= 0. && aMinAngle <= aTangentAngle)
+        {
+          anAngTol = 0.1;
+        }
+      }
+      if (ChFi3d::IsTangentFaces(E, F1, F2, GeomAbs_G1, anAngTol)) // weak condition
       {
         ConnectType = ChFiDS_Tangential;
       }
@@ -295,8 +403,7 @@ void BRepOffset_Analyse::Perform(const TopoDS_Shape&          S,
   myReplacement.Clear();
   myDescendants.Clear();
 
-  myAngle       = Angle;
-  double SinTol = std::abs(std::sin(Angle));
+  myAngle = Angle;
 
   // Build ancestors.
   BuildAncestors(S, myAncestors);
@@ -327,7 +434,7 @@ void BRepOffset_Analyse::Perform(const TopoDS_Shape&          S,
       {
         const TopoDS_Face& F1 = TopoDS::Face(L.First());
         const TopoDS_Face& F2 = TopoDS::Face(L.Last());
-        EdgeAnalyse(E, F1, F2, SinTol, myMapEdgeType(E));
+        EdgeAnalyse(E, F1, F2, myAngle, myMapEdgeType(E));
 
         // For tangent faces add artificial perpendicular face
         // to close the gap between them (if they have different offset values)
@@ -647,7 +754,7 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
 
         myMapEdgeType(aE).Clear();
         // Analyze edge again
-        EdgeAnalyse(aE, TopoDS::Face(aFOpposite), aFNew, aSinTol, myMapEdgeType(aE));
+        EdgeAnalyse(aE, TopoDS::Face(aFOpposite), aFNew, myAngle, myMapEdgeType(aE));
 
         // Analyze vertices
         NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aFNewEdgeMap;
@@ -737,7 +844,7 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
             EdgeAnalyse(aEG,
                         TopoDS::Face(aLEGA.First()),
                         TopoDS::Face(aLEGA.Last()),
-                        aSinTol,
+                        myAngle,
                         myMapEdgeType(aEG));
           }
         }
@@ -777,7 +884,7 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
         EdgeAnalyse(aEOpposite,
                     aFNew,
                     TopoDS::Face(aFToRemove),
-                    aSinTol,
+                    myAngle,
                     myMapEdgeType(aEOpposite));
 
         NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>* pEEMap =

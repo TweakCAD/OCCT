@@ -11,15 +11,32 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include <BRep_Tool.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
+#include <BRepOffsetAPI_ThruSections.hxx>
+#include <BRepOffset_Analyse.hxx>
+#include <BRepOffset_Interval.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <Geom_BSplineCurve.hxx>
 #include <GProp_GProps.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Ax2.hxx>
+#include <gp_Circ.hxx>
+#include <NCollection_Array1.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
@@ -146,4 +163,145 @@ TEST(BRepOffsetAPI_MakeThickSolidTest, ThickSolidLargerVolume)
   // The thickened face should produce a solid with volume > 0.
   // A planar face of area A thickened by offset d produces volume approximately A*d.
   EXPECT_GT(aResultVolume, aFaceArea * anOffset * 0.5);
+}
+
+// A bottle revolved about the Y axis: a cylinder wall of radius 35, a quadratic spline shoulder
+// that leaves the wall at about 4.2 degrees, and a neck of radius 14 that meets the shoulder at a
+// concave corner. Hollowed 2 mm inward through the top face with sharp joins, the offset wall and
+// the offset shoulder must be intersected: at y = 19.9258 for radius 33, where taking the edge as
+// tangent leaves the two offset faces about 0.15 mm apart.
+TEST(BRepOffsetAPI_MakeThickSolidTest, NearlyTangentEdgeIsIntersected)
+{
+  NCollection_Array1<gp_Pnt> aPoles(1, 3);
+  aPoles(1) = gp_Pnt(35.0, 20.0, 0.0);
+  aPoles(2) = gp_Pnt(32.7, 51.1, 0.0);
+  aPoles(3) = gp_Pnt(14.0, 75.6, 0.0);
+  NCollection_Array1<double> aKnots(1, 2);
+  aKnots(1) = 0.0;
+  aKnots(2) = 1.0;
+  NCollection_Array1<int> aMults(1, 2);
+  aMults(1) = 3;
+  aMults(2) = 3;
+  occ::handle<Geom_BSplineCurve> aShoulder = new Geom_BSplineCurve(aPoles, aKnots, aMults, 2);
+
+  BRepBuilderAPI_MakeWire aWire;
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, -100.0, 0.0), gp_Pnt(35.0, -100.0, 0.0)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(35.0, -100.0, 0.0), aPoles(1)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aShoulder).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aPoles(3), gp_Pnt(14.0, 100.0, 0.0)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(14.0, 100.0, 0.0), gp_Pnt(0.0, 100.0, 0.0)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 100.0, 0.0), gp_Pnt(0.0, -100.0, 0.0)).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  const TopoDS_Face aProfile = BRepBuilderAPI_MakeFace(aWire.Wire()).Face();
+  const TopoDS_Shape aBottle =
+    BRepPrimAPI_MakeRevol(aProfile, gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 1.0, 0.0)), 2.0 * M_PI)
+      .Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aBottle).IsValid());
+
+  NCollection_List<TopoDS_Shape> aFacesToRemove;
+  for (TopExp_Explorer anExp(aBottle, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    BRepAdaptor_Surface aSurf(TopoDS::Face(anExp.Current()));
+    if (aSurf.GetType() == GeomAbs_Plane && std::abs(aSurf.Plane().Location().Y() - 100.0) < 1.e-7)
+    {
+      aFacesToRemove.Append(anExp.Current());
+    }
+  }
+  ASSERT_EQ(aFacesToRemove.Extent(), 1);
+
+  BRepOffsetAPI_MakeThickSolid aMaker;
+  aMaker.MakeThickSolidByJoin(aBottle,
+                              aFacesToRemove,
+                              -2.0,
+                              1.e-3,
+                              BRepOffset_Skin,
+                              false,
+                              false,
+                              GeomAbs_Intersection);
+  aMaker.Build();
+  ASSERT_TRUE(aMaker.IsDone());
+  const TopoDS_Shape& aResult = aMaker.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+
+  // The inner vertex between the offset wall and the offset shoulder.
+  int    aNbFound = 0;
+  double aMaxTol  = 0.0;
+  for (TopExp_Explorer anExp(aResult, TopAbs_VERTEX); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Vertex& aV = TopoDS::Vertex(anExp.Current());
+    const gp_Pnt         aP = BRep_Tool::Pnt(aV);
+    if (std::abs(std::hypot(aP.X(), aP.Z()) - 33.0) < 1.e-3 && aP.Y() > 19.0 && aP.Y() < 21.0)
+    {
+      ++aNbFound;
+      EXPECT_NEAR(aP.Y(), 19.9258, 1.e-4);
+    }
+  }
+  EXPECT_GT(aNbFound, 0);
+  for (TopExp_Explorer anExp(aResult, TopAbs_EDGE); anExp.More(); anExp.Next())
+  {
+    aMaxTol = std::max(aMaxTol, BRep_Tool::Tolerance(TopoDS::Edge(anExp.Current())));
+  }
+  EXPECT_LT(aMaxTol, 1.e-3);
+
+  // The wall volume by quadrature of the profiles is 81928.71; the offset shoulder runs on past the
+  // spline's end to meet the neck, so the exact value depends a little on how it is extended.
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(aResult, aProps);
+  EXPECT_NEAR(aProps.Mass(), 81928.71, 2.0);
+}
+
+// A loft from a 70 x 60 rectangle with R8 corners to a circle of diameter 40, 100 above. Its side
+// faces meet tangentially where the sections are smooth and at a few degrees in between, so their
+// offsets touch along part of each seam and cannot be intersected along it. The seams are
+// classified at 0.1 rad, as for any offset distance; the offset's own angle is for faces that
+// meet at an angle all along their edge.
+TEST(BRepOffsetAPI_MakeThickSolidTest, PartlyTangentLoftSeamsStayTangent)
+{
+  // The rounded rectangle in the plane y = 0, centred on the y axis. Corner i covers the
+  // directions (cos a, sin a) in (x, z) for a from 90 i to 90 (i + 1) degrees; the corner's
+  // circle runs (cos t, -sin t) with its axis along y, so that is t from -a1 to -a0.
+  const double            aHX = 35.0, aHZ = 30.0, aR = 8.0;
+  BRepBuilderAPI_MakeWire aRect;
+  const gp_Dir            aY(0.0, 1.0, 0.0);
+  const double            aCX[4] = {aHX - aR, -(aHX - aR), -(aHX - aR), aHX - aR};
+  const double            aCZ[4] = {aHZ - aR, aHZ - aR, -(aHZ - aR), -(aHZ - aR)};
+  for (int i = 0; i < 4; ++i)
+  {
+    const int     j  = (i + 1) % 4;
+    const double  a0 = M_PI_2 * i, a1 = M_PI_2 * (i + 1);
+    const gp_Circ aCirc(gp_Ax2(gp_Pnt(aCX[i], 0.0, aCZ[i]), aY, gp_Dir(1.0, 0.0, 0.0)), aR);
+    const gp_Pnt  aEnd(aCX[i] + aR * std::cos(a1), 0.0, aCZ[i] + aR * std::sin(a1));
+    const gp_Pnt  aNext(aCX[j] + aR * std::cos(a1), 0.0, aCZ[j] + aR * std::sin(a1));
+    aRect.Add(BRepBuilderAPI_MakeEdge(aCirc, -a1, -a0).Edge());
+    aRect.Add(BRepBuilderAPI_MakeEdge(aEnd, aNext).Edge());
+  }
+  ASSERT_TRUE(aRect.IsDone());
+  const TopoDS_Wire aCircle = BRepBuilderAPI_MakeWire(
+                                BRepBuilderAPI_MakeEdge(gp_Circ(gp_Ax2(gp_Pnt(0.0, 100.0, 0.0), aY), 20.0)).Edge())
+                                .Wire();
+  BRepOffsetAPI_ThruSections aLoft(true, false);
+  aLoft.AddWire(aRect.Wire());
+  aLoft.AddWire(aCircle);
+  aLoft.Build();
+  ASSERT_TRUE(aLoft.IsDone());
+
+  // The angle MakeOffset uses for an offset of 2 with tolerance 1e-3.
+  const double                anOffsetAngle = 4.0 * std::asin(1.0e-3 / 1.0);
+  const auto                  aNbTangent    = [&](const double theAngle) {
+    BRepOffset_Analyse anAnalyse(aLoft.Shape(), theAngle);
+    int                aNb = 0;
+    for (TopExp_Explorer anExp(aLoft.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+    {
+      const NCollection_List<BRepOffset_Interval>& aTypes =
+        anAnalyse.Type(TopoDS::Edge(anExp.Current()));
+      if (!aTypes.IsEmpty() && aTypes.First().Type() == ChFiDS_Tangential)
+      {
+        ++aNb;
+      }
+    }
+    return aNb;
+  };
+  const int aNbAt01 = aNbTangent(0.1);
+  EXPECT_GT(aNbAt01, 0);
+  EXPECT_EQ(aNbTangent(anOffsetAngle), aNbAt01);
 }
