@@ -50,3 +50,46 @@ Base: `a9620f6` (OCCT V8.0.2 with Andy Aragon's patches), pinned by occt-wasm 5.
   seam also kept the unbounded range of its new pcurves, and enlarging the face threw
   "Geom_RectangularTrimmedSurface::V parameters out of range" at any inward depth. GTest:
   `BRepOffsetAPI_MakeThickSolidTest.PointedAndDimpledPolesOfRevolutionHollow`.
+- **A fillet corner with one tangent edge is taken as OnSame only where the support turns away.**
+  The backport of #1642 below reclassifies every corner with exactly one tangent edge, which
+  left a fillet on the end arc of an earlier fillet self-intersecting (`bugs modalg_7
+  bug27711_1`). The corner is now reclassified only where the fillet's support face fills the
+  larger angle between the spine and the tangent edge at the vertex. GTest:
+  `BRepFilletAPI_MakeFilletTest.FilletAlongEndOfEarlierFilletMeetingTangentFace`.
+
+## Backports
+
+Open pull requests to [Open-Cascade-SAS/OCCT](https://github.com/Open-Cascade-SAS/OCCT), cherry
+picked with their authors and GTests. Each goes once upstream merges it or an equivalent.
+
+- **Fillet ending on a face tangent to its support, or where a support seam ends**: backport of
+  upstream PR [#1642](https://github.com/Open-Cascade-SAS/OCCT/pull/1642).
+- **Fillet end intersection starting from an unset face parameter**: backport of upstream PR
+  [#1754](https://github.com/Open-Cascade-SAS/OCCT/pull/1754).
+- **Boolean section ends missing a shared tangent vertex**: backport of upstream PR
+  [#1853](https://github.com/Open-Cascade-SAS/OCCT/pull/1853).
+- **Restriction vertices lost in IntPatch seam decomposition**: backport of upstream PR
+  [#1544](https://github.com/Open-Cascade-SAS/OCCT/pull/1544).
+- **Offset direction of circular wires**: backport of upstream PR
+  [#1760](https://github.com/Open-Cascade-SAS/OCCT/pull/1760).
+- **Shell removing faces that leave the rest in several pieces**: backport of upstream PR
+  [#1674](https://github.com/Open-Cascade-SAS/OCCT/pull/1674).
+- **GeomPlate rejecting a G1 constraint with a null normal** (a stack overflow at loft corner
+  fillets): backport of upstream PR [#1756](https://github.com/Open-Cascade-SAS/OCCT/pull/1756).
+- **Geom_RectangularTrimmedSurface rejecting non-finite trim parameters**: backport of upstream
+  PR [#1757](https://github.com/Open-Cascade-SAS/OCCT/pull/1757).
+- **BRepTools_WireExplorer ending at a pcurve too short to step along**: backport of upstream PR
+  [#1666](https://github.com/Open-Cascade-SAS/OCCT/pull/1666).
+- **BRepCheck_Solid with several shells**: backport of upstream PR
+  [#1813](https://github.com/Open-Cascade-SAS/OCCT/pull/1813).
+- **A missing pcurve in DoSplitSEAMOnFace**: backport of upstream PR
+  [#1535](https://github.com/Open-Cascade-SAS/OCCT/pull/1535).
+- **Approx_SameParameter reporting an infinite tolerance for a sample that is not a number**:
+  backport of upstream PR [#1844](https://github.com/Open-Cascade-SAS/OCCT/pull/1844).
+- **Fillet to cylinders leaving self-intersecting geometry**: backport of upstream PR
+  [#1537](https://github.com/Open-Cascade-SAS/OCCT/pull/1537).
+- **Edge extended beyond both vertices by fillet ends**: backport of upstream PR
+  [#1592](https://github.com/Open-Cascade-SAS/OCCT/pull/1592).
+- **Fillet crash on a section around a single vertex**: backport of upstream PR
+  [#1730](https://github.com/Open-Cascade-SAS/OCCT/pull/1730). `ChFiDS_FilSpine::ComputeLaw`
+  here already raises for a section that covers no edge, so that part of the PR is not taken.
