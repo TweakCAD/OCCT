@@ -61,6 +61,7 @@
 #include <TopOpeBRepDS_HDataStructure.hxx>
 #include <TopOpeBRepDS_Surface.hxx>
 #include <BRepLib_MakeEdge.hxx>
+#include <NCollection_Map.hxx>
 
 static void ReorderFaces(TopoDS_Face&         theF1,
                          TopoDS_Face&         theF2,
@@ -79,11 +80,16 @@ static void ReorderFaces(TopoDS_Face&         theF1,
     return;
   }
 
-  // Loop until find <theF1> or <theF2>
-  TopoDS_Edge PrevEdge = thePrevEdge;
-  TopoDS_Edge CurEdge;
-  TopoDS_Face PrevFace = theFirstFace;
-  TopoDS_Face CurFace;
+  // Walk round the common vertex, from face to face across their edges there, until <theF1> or
+  // <theF2>. Across an edge of more than two faces (bodies touching along a line) the next face
+  // is not defined, and the contour cannot be followed, as at such an edge in FaceTangency. A
+  // walk that comes back to an edge it has crossed does not reach either face.
+  TopoDS_Edge                                            PrevEdge = thePrevEdge;
+  TopoDS_Edge                                            CurEdge;
+  TopoDS_Face                                            PrevFace = theFirstFace;
+  TopoDS_Face                                            CurFace;
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aVisited;
+  aVisited.Add(thePrevEdge);
   for (;;)
   {
     NCollection_IndexedDataMap<TopoDS_Shape,
@@ -91,6 +97,7 @@ static void ReorderFaces(TopoDS_Face&         theF1,
                                TopTools_ShapeMapHasher>
       aVertexEdgeMap;
     TopExp::MapShapesAndAncestors(PrevFace, TopAbs_VERTEX, TopAbs_EDGE, aVertexEdgeMap);
+    bool isNext = false;
     for (const auto& anEdge : aVertexEdgeMap.FindFromKey(theCommonVertex))
     {
       if (anEdge.IsSame(PrevEdge))
@@ -100,6 +107,10 @@ static void ReorderFaces(TopoDS_Face&         theF1,
 
       CurEdge                                     = TopoDS::Edge(anEdge);
       const NCollection_List<TopoDS_Shape>& Flist = theEFmap.FindFromKey(CurEdge);
+      if (Flist.Extent() > 2)
+      {
+        throw Standard_ConstructionError("ChFi3d_Builder:only 2 faces");
+      }
       CurFace = PrevFace.IsSame(TopoDS::Face(Flist.First())) ? TopoDS::Face(Flist.Last())
                                                              : TopoDS::Face(Flist.First());
       if (CurFace.IsSame(theF1))
@@ -111,8 +122,14 @@ static void ReorderFaces(TopoDS_Face&         theF1,
         std::swap(theF1, theF2);
         return;
       }
+      isNext = true;
     }
 
+    if (!isNext || !aVisited.Add(CurEdge))
+    {
+      throw Standard_ConstructionError(
+        "ChFi3d_Builder: the faces round a vertex of the contour do not lead to the next edge");
+    }
     PrevEdge = CurEdge;
     PrevFace = CurFace;
   }

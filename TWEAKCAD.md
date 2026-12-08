@@ -64,6 +64,13 @@ Base: `a9620f6` (OCCT V8.0.2 with Andy Aragon's patches), pinned by occt-wasm 5.
   extended parts meet (the bisecting plane where both run straight, ruled faces where a part is
   curved), and both parts take one part's cut edges. Corners too sharp for that are intersected
   as before. GTest: `BRepOffsetAPI_MakePipeShell_Test.RightCornersAtArcsAreMitred`.
+- **A fillet contour through an edge of more than two faces is refused at once.**
+  A fillet or chamfer on a tube's rim, where the tube and a floor fused into two solids touching
+  along a line, never returned on one of the two rim arcs: following the contour round the
+  vertex of that four-face edge, `ReorderFaces` took each edge's other face as the first or last
+  of its faces and walked round the vertex for ever. It now refuses such an edge as
+  `FaceTangency` already did on the other arc ("only 2 faces"), and a walk that comes back to an
+  edge it has crossed. GTest: `BRepFilletAPI_MakeFilletTest.RimWhereBodiesTouchAlongALineIsRefused`.
 
 ## Backports
 

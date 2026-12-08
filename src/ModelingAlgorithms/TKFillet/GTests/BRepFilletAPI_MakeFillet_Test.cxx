@@ -23,6 +23,7 @@
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <ChFi3d_FilletShape.hxx>
@@ -57,6 +58,7 @@
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
 #include <gp_Vec.hxx>
+#include <Standard_ConstructionError.hxx>
 #include <Standard_Failure.hxx>
 
 #include <gtest/gtest.h>
@@ -1210,4 +1212,54 @@ TEST(BRepFilletAPI_MakeFilletTest, SliverEdgeBeforeFirstAnalyticSection)
   BRepGProp::VolumeProperties(aReference, aReferenceProperties);
   BRepGProp::VolumeProperties(aResult, aProperties);
   EXPECT_NEAR(aProperties.Mass(), aReferenceProperties.Mass(), 1.e-2);
+}
+
+// A floor 135 x 4 x 40 and a tube (radius 15 outside, 11 inside, along Z) whose outside touches
+// the floor's top along a line: fused, they stay two solids sharing that line, an edge of four
+// faces. The tube's outer rim is two arcs, both ending where that edge does. A fillet or chamfer
+// on either arc cannot follow the contour through that vertex and is refused when the edge is
+// added; on the 90 degree arc it used to walk round the vertex for ever. The inner rim, away
+// from the floor, still builds.
+TEST(BRepFilletAPI_MakeFilletTest, RimWhereBodiesTouchAlongALineIsRefused)
+{
+  const TopoDS_Shape aFloor = BRepPrimAPI_MakeBox(gp_Pnt(0., 0., -20.), 135., 4., 40.).Shape();
+  const gp_Ax2       anAxis(gp_Pnt(105., 19., -20.), gp_Dir(0., 0., 1.));
+  const TopoDS_Shape aTube = BRepAlgoAPI_Cut(BRepPrimAPI_MakeCylinder(anAxis, 15., 40.).Shape(),
+                                             BRepPrimAPI_MakeCylinder(anAxis, 11., 40.).Shape())
+                               .Shape();
+  BRepAlgoAPI_Fuse aFuse(aFloor, aTube);
+  ASSERT_TRUE(aFuse.IsDone());
+  const TopoDS_Shape& aShape = aFuse.Shape();
+
+  // The rim edges at z = 20: the outer arcs, and the inner circle.
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdges;
+  TopExp::MapShapes(aShape, TopAbs_EDGE, anEdges);
+  NCollection_List<TopoDS_Edge> anOuter, anInner;
+  for (int anIndex = 1; anIndex <= anEdges.Extent(); ++anIndex)
+  {
+    const TopoDS_Edge& anEdge = TopoDS::Edge(anEdges(anIndex));
+    BRepAdaptor_Curve  aCurve(anEdge);
+    if (aCurve.GetType() != GeomAbs_Circle
+        || std::abs(aCurve.Circle().Location().Z() - 20.) > 1.e-9)
+    {
+      continue;
+    }
+    (aCurve.Circle().Radius() > 13. ? anOuter : anInner).Append(anEdge);
+  }
+  ASSERT_EQ(anOuter.Extent(), 2);
+  ASSERT_EQ(anInner.Extent(), 1);
+
+  for (const TopoDS_Edge& anArc : anOuter)
+  {
+    BRepFilletAPI_MakeFillet aFillet(aShape);
+    EXPECT_THROW(aFillet.Add(1., anArc), Standard_ConstructionError);
+    BRepFilletAPI_MakeChamfer aChamfer(aShape);
+    EXPECT_THROW(aChamfer.Add(1., anArc), Standard_ConstructionError);
+  }
+
+  BRepFilletAPI_MakeFillet anInnerFillet(aShape);
+  anInnerFillet.Add(1., anInner.First());
+  anInnerFillet.Build();
+  ASSERT_TRUE(anInnerFillet.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(anInnerFillet.Shape()).IsValid());
 }
