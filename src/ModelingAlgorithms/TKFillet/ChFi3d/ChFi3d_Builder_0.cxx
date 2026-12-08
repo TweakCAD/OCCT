@@ -22,11 +22,13 @@
 
 #include <AppParCurves_MultiBSpCurve.hxx>
 #include <Approx_SameParameter.hxx>
+#include <BRepClass_FaceClassifier.hxx>
 #include <BRepLib.hxx>
 #include <BRepTools.hxx>
 #include <BRepTopAdaptor_HVertex.hxx>
 #include <BRepTopAdaptor_TopolTool.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <ChFi3d.hxx>
 #include <ChFiDS_FilSpine.hxx>
 #include <ElCLib.hxx>
@@ -36,6 +38,7 @@
 #include <Geom2dInt_GInter.hxx>
 #include <Geom2d_BezierCurve.hxx>
 #include <Geom2d_BSplineCurve.hxx>
+#include <Geom2d_Curve.hxx>
 #include <Geom2d_Circle.hxx>
 #include <Geom2d_Ellipse.hxx>
 #include <Geom2d_Hyperbola.hxx>
@@ -502,10 +505,44 @@ void ChFi3d_conexfaces(const TopoDS_Edge& E,
 }
 
 //=======================================================================
-// function : EdgeState
-// purpose  : check concavities for the tops with 3 edges.
+// function : IsReflexCorner
+// purpose  : true when theF, bounded by theE1 and theE2 at theV, fills the larger of the
+//            two angles between them there
 //=======================================================================
-ChFiDS_State ChFi3d_EdgeState(TopoDS_Edge* E, const ChFiDS_Map& EFMap)
+static bool ChFi3d_IsReflexCorner(const TopoDS_Face&   theF,
+                                  const TopoDS_Edge&   theE1,
+                                  const TopoDS_Edge&   theE2,
+                                  const TopoDS_Vertex& theV)
+{
+  // A point between the two edges a little way from the vertex is inside the face when the
+  // face fills the smaller angle, and outside it when the face fills the larger one.
+  gp_Pnt2d           aNear[2];
+  const TopoDS_Edge* anEdges[2] = {&theE1, &theE2};
+  for (int k = 0; k < 2; ++k)
+  {
+    double                          aFirst, aLast;
+    const occ::handle<Geom2d_Curve> aPCurve =
+      BRep_Tool::CurveOnSurface(*anEdges[k], theF, aFirst, aLast);
+    TopoDS_Vertex aV1, aV2;
+    TopExp::Vertices(*anEdges[k], aV1, aV2);
+    if (aPCurve.IsNull() || aV1.IsSame(aV2))
+    {
+      return false;
+    }
+    const double aStep = 0.01 * (aLast - aFirst);
+    aNear[k] = aV1.IsSame(theV) ? aPCurve->Value(aFirst + aStep) : aPCurve->Value(aLast - aStep);
+  }
+  const gp_Pnt2d           aBetween(0.5 * (aNear[0].XY() + aNear[1].XY()));
+  BRepClass_FaceClassifier aClassifier(theF, aBetween, Precision::PConfusion());
+  return aClassifier.State() == TopAbs_OUT;
+}
+
+//=======================================================================
+// function : EdgeState
+// purpose  : check concavities for the tops with 3 edges. theSpine is the index in E of
+//            the edge the fillet runs along.
+//=======================================================================
+ChFiDS_State ChFi3d_EdgeState(TopoDS_Edge* E, const ChFiDS_Map& EFMap, const int theSpine)
 {
   ChFiDS_State sst;
   int          i, j;
@@ -567,16 +604,42 @@ ChFiDS_State ChFi3d_EdgeState(TopoDS_Edge* E, const ChFiDS_Map& EFMap)
     {
       sst = ChFiDS_OnDiff;
       // An edge whose faces are tangent has no concavity of its own: it is the limit of a
-      // concave edge as well as of a convex one. The end face then continues one face of the
-      // fillet, which the fillet's contact on that face can never cross, so the fillet ends
-      // with one point on an edge as on a corner OnSame.
-      if (i != 10 && j != 10
-          && (ChFi3d::IsTangentFaces(E[0], F1, F2) ? 1 : 0)
-                 + (ChFi3d::IsTangentFaces(E[1], F3, F4) ? 1 : 0)
-                 + (ChFi3d::IsTangentFaces(E[2], F5, F6) ? 1 : 0)
-               == 1)
+      // concave edge as well as of a convex one. When it bounds a face of the fillet that
+      // turns through more than a half turn from the spine to it at the vertex (a slab side
+      // tangent to a cylinder rising from the slab), the end face continues that face of the
+      // fillet on the far side of the spine: the fillet's contact on it never reaches the
+      // tangent edge, so the fillet ends with one point on an edge as on a corner OnSame. When
+      // the face fills the smaller angle (a face tangent to an earlier fillet), the contact
+      // reaches the tangent edge as on any corner OnDiff.
+      if (theSpine >= 0 && theSpine < 3 && i != 10 && j != 10)
       {
-        sst = ChFiDS_OnSame;
+        const TopoDS_Face* aFaces[3][2] = {{&F1, &F2}, {&F3, &F4}, {&F5, &F6}};
+        int                aNbTangent = 0, aTangent = -1;
+        for (int k = 0; k < 3; ++k)
+        {
+          if (ChFi3d::IsTangentFaces(E[k], *aFaces[k][0], *aFaces[k][1]))
+          {
+            ++aNbTangent;
+            aTangent = k;
+          }
+        }
+        if (aNbTangent == 1 && aTangent != theSpine)
+        {
+          TopoDS_Vertex aCorner;
+          for (int k = 0; k < 2; ++k)
+          {
+            const TopoDS_Face& aSupport = *aFaces[theSpine][k];
+            if ((aSupport.IsSame(*aFaces[aTangent][0]) || aSupport.IsSame(*aFaces[aTangent][1]))
+                && TopExp::CommonVertex(E[theSpine], E[aTangent], aCorner))
+            {
+              if (ChFi3d_IsReflexCorner(aSupport, E[theSpine], E[aTangent], aCorner))
+              {
+                sst = ChFiDS_OnSame;
+              }
+              break;
+            }
+          }
+        }
       }
     }
     else

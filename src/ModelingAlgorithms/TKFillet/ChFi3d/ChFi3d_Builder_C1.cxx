@@ -788,7 +788,7 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
         E[0] = CV1.Arc();
         E[1] = CV2.Arc();
         E[2] = Arcspine;
-        if (ChFi3d_EdgeState(E, myEFMap) != ChFiDS_OnDiff)
+        if (ChFi3d_EdgeState(E, myEFMap, 2) != ChFiDS_OnDiff)
         {
           IFadArc = 2;
         }
@@ -2406,7 +2406,7 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
         ChFi3d_cherche_element(Vtx, EdgeSpine, F1, threeE[0], V2);
         ChFi3d_cherche_element(Vtx, EdgeSpine, F2, threeE[1], V2);
         threeE[2] = EdgeSpine;
-        if (ChFi3d_EdgeState(threeE, myEFMap) == ChFiDS_OnSame)
+        if (ChFi3d_EdgeState(threeE, myEFMap, 2) == ChFiDS_OnSame)
         {
           isOnSame1 = true;
           nb        = 1;

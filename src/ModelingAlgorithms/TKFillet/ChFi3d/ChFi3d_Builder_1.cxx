@@ -812,7 +812,7 @@ void ChFi3d_Builder::PerformExtremity(const occ::handle<ChFiDS_Spine>& Spine)
 
       if (!sommetpourri && aLocNbG1Connections < 4)
       {
-        sst = ChFi3d_EdgeState(E, myEFMap);
+        sst = ChFi3d_EdgeState(E, myEFMap, 0);
       }
       if (ii == 1)
       {

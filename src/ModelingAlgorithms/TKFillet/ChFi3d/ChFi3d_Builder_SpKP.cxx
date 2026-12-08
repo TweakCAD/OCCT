@@ -1210,7 +1210,7 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
         ChFi3d_cherche_element(bout1, support, F1, threeE[0], boutemp);
         ChFi3d_cherche_element(bout1, support, F2, threeE[1], boutemp);
         threeE[2] = support;
-        if (ChFi3d_EdgeState(threeE, myEFMap) == ChFiDS_OnSame)
+        if (ChFi3d_EdgeState(threeE, myEFMap, 2) == ChFiDS_OnSame)
         {
           onS = 1;
         }
@@ -1347,7 +1347,7 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
         ChFi3d_cherche_element(bout2, support, F1, threeE[0], boutemp);
         ChFi3d_cherche_element(bout2, support, F2, threeE[1], boutemp);
         threeE[2] = support;
-        if (ChFi3d_EdgeState(threeE, myEFMap) == ChFiDS_OnSame)
+        if (ChFi3d_EdgeState(threeE, myEFMap, 2) == ChFiDS_OnSame)
         {
           onS = 1;
         }

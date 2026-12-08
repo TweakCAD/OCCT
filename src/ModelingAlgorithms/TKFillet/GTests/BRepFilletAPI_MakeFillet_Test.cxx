@@ -594,6 +594,74 @@ TEST(BRepFilletAPI_MakeFilletTest, FilletEndingOnFaceTangentToSupport)
   }
 }
 
+// A block standing on a plate, with a fillet R0.5 along the foot of its front side. The arc that
+// ends that fillet on each side of the block is filleted in turn. At the arc's lower end the
+// plate's top is tangent to the first fillet, but the first fillet fills the smaller angle between
+// the arc and that tangent edge, so the second fillet's contact on it reaches the tangent edge
+// and the corner is an ordinary one where the faces at the arc's ends differ in concavity.
+TEST(BRepFilletAPI_MakeFilletTest, FilletAlongEndOfEarlierFilletMeetingTangentFace)
+{
+  BRepPrimAPI_MakeBox aPlate(gp_Pnt(-3.0, -3.0, -3.0), 6.0, 6.0, 3.0);
+  BRepPrimAPI_MakeBox aBlock(gp_Pnt(-1.5, -1.5, 0.0), 3.0, 3.0, 3.0);
+  BRepAlgoAPI_Fuse    aFuse(aPlate.Shape(), aBlock.Shape());
+  ASSERT_TRUE(aFuse.IsDone());
+  ShapeUpgrade_UnifySameDomain anUnify(aFuse.Shape());
+  anUnify.Build();
+  const TopoDS_Shape& aSolid = anUnify.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+
+  const auto anEdgeBetween =
+    [](const TopoDS_Shape& theShape, const gp_Pnt& theA, const gp_Pnt& theB) {
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdges;
+      TopExp::MapShapes(theShape, TopAbs_EDGE, anEdges);
+      for (int anIndex = 1; anIndex <= anEdges.Extent(); ++anIndex)
+      {
+        const TopoDS_Edge& anEdge = TopoDS::Edge(anEdges(anIndex));
+        BRepAdaptor_Curve  aCurve(anEdge);
+        const gp_Pnt       aFirst = aCurve.Value(aCurve.FirstParameter());
+        const gp_Pnt       aLast  = aCurve.Value(aCurve.LastParameter());
+        if ((aFirst.Distance(theA) < 1.e-6 && aLast.Distance(theB) < 1.e-6)
+            || (aFirst.Distance(theB) < 1.e-6 && aLast.Distance(theA) < 1.e-6))
+        {
+          return anEdge;
+        }
+      }
+      return TopoDS_Edge();
+    };
+
+  const TopoDS_Edge aFoot = anEdgeBetween(aSolid, gp_Pnt(-1.5, -1.5, 0.0), gp_Pnt(1.5, -1.5, 0.0));
+  ASSERT_FALSE(aFoot.IsNull());
+  BRepFilletAPI_MakeFillet aFirst(aSolid);
+  aFirst.Add(0.5, aFoot);
+  ASSERT_NO_THROW(aFirst.Build());
+  ASSERT_TRUE(aFirst.IsDone());
+  const TopoDS_Shape& aFilleted = aFirst.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aFilleted).IsValid());
+
+  // The volumes are those of the OCCT test bugs modalg_7 bug27711_1, which builds the same shape.
+  const double aRadii[]   = {0.1, 0.2};
+  const double aVolumes[] = {135.154, 135.134};
+  for (const double aSide : {-1.5, 1.5})
+  {
+    SCOPED_TRACE(aSide);
+    const TopoDS_Edge anArc =
+      anEdgeBetween(aFilleted, gp_Pnt(aSide, -1.5, 0.5), gp_Pnt(aSide, -2.0, 0.0));
+    ASSERT_FALSE(anArc.IsNull());
+    for (int anIndex = 0; anIndex < 2; ++anIndex)
+    {
+      SCOPED_TRACE(aRadii[anIndex]);
+      BRepFilletAPI_MakeFillet aSecond(aFilleted);
+      aSecond.Add(aRadii[anIndex], anArc);
+      ASSERT_NO_THROW(aSecond.Build());
+      ASSERT_TRUE(aSecond.IsDone());
+      EXPECT_TRUE(BRepCheck_Analyzer(aSecond.Shape()).IsValid());
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(aSecond.Shape(), aProps);
+      EXPECT_NEAR(aProps.Mass(), aVolumes[anIndex], 1.e-3);
+    }
+  }
+}
+
 // A lever: an arm 60 high whose sides are tangent to two bosses (R100 at the origin, R40 at
 // x = 300, both along Z) and whose outline follows each boss beyond its tangent points. The R40
 // boss's face is unified with the arm's rounded end below z = 60, so its seam only runs above
@@ -617,13 +685,13 @@ TEST(BRepFilletAPI_MakeFilletTest, FilletEndingWhereSupportSeamEnds)
     BRepBuilderAPI_MakeEdge(aSmall2, aBig2),
     BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aBig2, gp_Pnt(-R1, 0.0, 0.0), aBig1).Value()));
   BRepPrimAPI_MakePrism    anArm(BRepBuilderAPI_MakeFace(anOutline.Wire()).Face(),
-                                 gp_Vec(0.0, 0.0, aHeight));
+                              gp_Vec(0.0, 0.0, aHeight));
   BRepPrimAPI_MakeCylinder aBigBoss(gp_Ax2(gp::Origin(), gp::DZ(), gp::DX()), R1, 170.0);
   BRepPrimAPI_MakeCylinder aSmallBoss(gp_Ax2(gp_Pnt(aDist, 0.0, 0.0), gp::DZ(), gp::DX()),
                                       R2,
                                       110.0);
   BRepAlgoAPI_Fuse         aFuse(BRepAlgoAPI_Fuse(anArm.Shape(), aBigBoss.Shape()).Shape(),
-                                 aSmallBoss.Shape());
+                         aSmallBoss.Shape());
   ASSERT_TRUE(aFuse.IsDone());
   ShapeUpgrade_UnifySameDomain anUnify(aFuse.Shape());
   anUnify.Build();

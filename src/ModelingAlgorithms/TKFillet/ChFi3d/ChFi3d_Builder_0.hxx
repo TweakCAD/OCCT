@@ -109,7 +109,9 @@ void ChFi3d_conexfaces(const TopoDS_Edge& E,
                        TopoDS_Face&       F2,
                        const ChFiDS_Map&  EFMap);
 
-ChFiDS_State ChFi3d_EdgeState(TopoDS_Edge* E, const ChFiDS_Map& EFMap);
+//! Concavity state of a vertex with three edges E; theSpine is the index in E of the edge the
+//! fillet runs along.
+ChFiDS_State ChFi3d_EdgeState(TopoDS_Edge* E, const ChFiDS_Map& EFMap, const int theSpine);
 
 bool ChFi3d_KParticular(const occ::handle<ChFiDS_Spine>& Spine,
                         const int                        IE,
