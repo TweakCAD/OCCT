@@ -42,3 +42,11 @@ Base: `a9620f6` (OCCT V8.0.2 with Andy Aragon's patches), pinned by occt-wasm 5.
   came out empty, still valid. A tangent zone also has to hold along the restriction now. GTests:
   `GeomAPI_IntSSTest.PlaneHoldingEdgeOfRuledSurfaceAlsoCutsTheRuling`,
   `BRepOffsetAPI_ThruSectionsTest.TwistedLoftJoinsBlockOnItsFirstSection`.
+- **Poles of revolution that are not smooth offset in both directions.**
+  An offset of a face of revolution whose meridian meets the axis at an angle no longer reaches the
+  axis at the face's pole. The pole code extended the offset out of the body and trimmed it into
+  the body, but a dimpled pole (the meridian rising into the axis) needs the opposite, so its
+  inward offset threw `Standard_OutOfRange`; the choice now follows the geometry. A trimmed pole's
+  seam also kept the unbounded range of its new pcurves, and enlarging the face threw
+  "Geom_RectangularTrimmedSurface::V parameters out of range" at any inward depth. GTest:
+  `BRepOffsetAPI_MakeThickSolidTest.PointedAndDimpledPolesOfRevolutionHollow`.
