@@ -56,6 +56,14 @@ Base: `a9620f6` (OCCT V8.0.2 with Andy Aragon's patches), pinned by occt-wasm 5.
   bug27711_1`). The corner is now reclassified only where the fillet's support face fills the
   larger angle between the spine and the tangent edge at the vertex. GTest:
   `BRepFilletAPI_MakeFilletTest.FilletAlongEndOfEarlierFilletMeetingTangentFace`.
+- **Right corners of a sweep are cut where the parts meet.**
+  A pipe with right corners came out invalid where the path turned sharply at an arc: the two
+  parts of a corner, each extended past it, were intersected with each other, and two pipes of
+  the same section touch at the corner, so that intersection is degenerate. Each part is now
+  extended straight past the corner and cut on its own by one tool through the curve where the
+  extended parts meet (the bisecting plane where both run straight, ruled faces where a part is
+  curved), and both parts take one part's cut edges. Corners too sharp for that are intersected
+  as before. GTest: `BRepOffsetAPI_MakePipeShell_Test.RightCornersAtArcsAreMitred`.
 
 ## Backports
 

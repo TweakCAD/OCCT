@@ -17,6 +17,7 @@
 #include <BRep_Tool.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
@@ -30,6 +31,7 @@
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Vec.hxx>
 #include <Law_Linear.hxx>
 #include <Precision.hxx>
 #include <Standard_Handle.hxx>
@@ -43,6 +45,7 @@
 #include <TopExp_Explorer.hxx>
 
 #include <cmath>
+#include <utility>
 
 namespace
 {
@@ -277,4 +280,95 @@ TEST(BRepOffsetAPI_MakePipeShell_Test, NullAuxiliarySpinePreservesMode)
   aPipe.Build();
   ASSERT_TRUE(aPipe.IsDone());
   EXPECT_TRUE(BRepCheck_Analyzer(aPipe.Shape()).IsValid());
+}
+
+// A pipe with right corners where the path turns sharply at an arc: line -> arc -> line with the
+// corner after the arc, the same path the other way (the corner before the arc), and line -> arc
+// -> arc with a corner between the arcs. The parts meet where, extended straight past the corner,
+// they cross: in the bisecting plane on the outer side, and where the curved part meets the other
+// part on the inner side. The pipe is a valid solid whose volume is close to the section's area
+// times the path's length (exact for a mitre between straight parts).
+TEST(BRepOffsetAPI_MakePipeShell_Test, RightCornersAtArcsAreMitred)
+{
+  const double R = 6., R2 = 8.;
+  for (const double aKink : {4.6, 30., 90.})
+  {
+    const double aSweep = (180. - aKink) * M_PI / 180.;
+    const gp_Pnt aC(R, 40., 0.);
+    const gp_Pnt anE(aC.X() - R * std::cos(aSweep), aC.Y() + R * std::sin(aSweep), 0.);
+    const gp_Pnt aM(aC.X() - R * std::cos(aSweep / 2.), aC.Y() + R * std::sin(aSweep / 2.), 0.);
+    for (int aPath = 0; aPath < 3; ++aPath)
+    {
+      BRepBuilderAPI_MakeWire aWire;
+      gp_Pnt                  aStart(0., 0., 0.);
+      double                  aLength = 40. + R * aSweep;
+      if (aPath == 0)
+      {
+        aWire.Add(BRepBuilderAPI_MakeEdge(aStart, gp_Pnt(0., 40., 0.)).Edge());
+        aWire.Add(
+          BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(gp_Pnt(0., 40., 0.), aM, anE).Value()).Edge());
+        aWire.Add(BRepBuilderAPI_MakeEdge(anE, gp_Pnt(anE.X(), 0., 0.)).Edge());
+        aLength += anE.Y();
+      }
+      else if (aPath == 1)
+      {
+        aStart = gp_Pnt(anE.X(), 0., 0.);
+        aWire.Add(BRepBuilderAPI_MakeEdge(aStart, anE).Edge());
+        aWire.Add(
+          BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(anE, aM, gp_Pnt(0., 40., 0.)).Value()).Edge());
+        aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0., 40., 0.), gp_Pnt(0., 0., 0.)).Edge());
+        aLength += anE.Y();
+      }
+      else
+      {
+        const gp_Pnt aC2(anE.X() + R2, anE.Y(), 0.);
+        const gp_Pnt anE2(aC2.X() - R2 * std::cos(M_PI / 3.),
+                          aC2.Y() - R2 * std::sin(M_PI / 3.),
+                          0.);
+        aWire.Add(BRepBuilderAPI_MakeEdge(aStart, gp_Pnt(0., 40., 0.)).Edge());
+        aWire.Add(
+          BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(gp_Pnt(0., 40., 0.), aM, anE).Value()).Edge());
+        aWire.Add(
+          BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(anE, gp_Vec(0., -1., 0.), anE2).Value())
+            .Edge());
+        aLength += R2 * M_PI / 3.;
+      }
+      for (const bool isRectangle : {false, true})
+      {
+        SCOPED_TRACE(testing::Message()
+                     << "kink " << aKink << " path " << aPath << " rectangle " << isRectangle);
+        const gp_Ax2 anAx(aStart, gp_Dir(0., 1., 0.));
+        TopoDS_Wire  aSection;
+        double       anArea = M_PI;
+        if (isRectangle)
+        {
+          BRepBuilderAPI_MakePolygon aPolygon;
+          for (const auto& aUV : {std::pair{-1., -0.5}, {1., -0.5}, {1., 0.5}, {-1., 0.5}})
+          {
+            aPolygon.Add(aStart.Translated(gp_Vec(anAx.XDirection()) * aUV.first
+                                           + gp_Vec(anAx.YDirection()) * aUV.second));
+          }
+          aPolygon.Close();
+          aSection = aPolygon.Wire();
+          anArea   = 2.;
+        }
+        else
+        {
+          aSection =
+            BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(gp_Circ(anAx, 1.)).Edge()).Wire();
+        }
+        BRepOffsetAPI_MakePipeShell aPipe(aWire.Wire());
+        aPipe.SetMode(false);
+        aPipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
+        aPipe.Add(aSection, false, false);
+        aPipe.Build();
+        ASSERT_TRUE(aPipe.IsDone());
+        ASSERT_TRUE(aPipe.MakeSolid());
+        EXPECT_TRUE(BRepCheck_Analyzer(aPipe.Shape()).IsValid());
+        GProp_GProps aProps;
+        BRepGProp::VolumeProperties(aPipe.Shape(), aProps);
+        EXPECT_NEAR(aProps.Mass(), anArea * aLength, 5.e-4 * anArea * aLength);
+      }
+    }
+  }
 }

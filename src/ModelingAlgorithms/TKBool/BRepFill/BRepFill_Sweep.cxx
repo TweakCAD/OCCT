@@ -42,6 +42,34 @@
 #include <Geom2d_TrimmedCurve.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
 #include <Geom_BezierCurve.hxx>
+#include <Geom_BoundedSurface.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_SurfaceOfLinearExtrusion.hxx>
+#include <GeomConvert_ApproxSurface.hxx>
+#include <BOPAlgo_Splitter.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <GeomAPI_IntCS.hxx>
+#include <BRepAlgoAPI_Section.hxx>
+#include <GeomAPI_ProjectPointOnCurve.hxx>
+#include <GeomAPI_IntSS.hxx>
+#include <GeomAPI_Interpolate.hxx>
+#include <GeomAPI_ProjectPointOnSurf.hxx>
+#include <GeomFill.hxx>
+#include <Geom_Line.hxx>
+#include <NCollection_Sequence.hxx>
+#include <BRepGProp.hxx>
+#include <BRepTools_ReShape.hxx>
+#include <Bnd_Box.hxx>
+#include <Extrema_ExtPC.hxx>
+#include <GeomProjLib.hxx>
+#include <GProp_GProps.hxx>
+#include <NCollection_DataMap.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <NCollection_Map.hxx>
+#include <gp_Ax3.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Lin.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_Plane.hxx>
@@ -1899,6 +1927,209 @@ static void ReverseEdgeInFirstOrLastWire(TopoDS_Shape& theWire, const TopoDS_Sha
   }
 }
 
+//=======================================================================
+// function : EndsAlong
+// purpose  : True when every isoline of <theSurface> in the path direction
+//            leaves its end (the last one if <theAfter>) along <theTangent>,
+//            the path's tangent there: extended straight, the surface then
+//            runs on as the part's own straight extension.
+//=======================================================================
+static bool EndsAlong(const occ::handle<Geom_Surface>& theSurface,
+                      const bool                       theInU,
+                      const bool                       theAfter,
+                      const gp_Vec&                    theTangent)
+{
+  if (theTangent.Magnitude() < gp::Resolution())
+  {
+    return false;
+  }
+  double aU1, aU2, aV1, aV2;
+  theSurface->Bounds(aU1, aU2, aV1, aV2);
+  for (int i = 0; i <= 20; ++i)
+  {
+    gp_Pnt aP;
+    gp_Vec aDU, aDV;
+    if (theInU)
+    {
+      theSurface->D1(theAfter ? aU2 : aU1, aV1 + (aV2 - aV1) * i / 20., aP, aDU, aDV);
+    }
+    else
+    {
+      theSurface->D1(aU1 + (aU2 - aU1) * i / 20., theAfter ? aV2 : aV1, aP, aDU, aDV);
+    }
+    const gp_Vec& aD = theInU ? aDU : aDV;
+    if (aD.Magnitude() < gp::Resolution() || !aD.IsParallel(theTangent, 1.e-6))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+//=======================================================================
+// function : StraightExtensionParam
+// purpose  : The parameter length by which <theSurface> must be extended
+//            past one end of its path direction so that every isoline of
+//            that direction, continued straight, is at least <theLength>
+//            long. Faces swept along the same path share this parameter.
+//=======================================================================
+static double StraightExtensionParam(const occ::handle<Geom_Surface>& theSurface,
+                                     const double                     theLength,
+                                     const bool                       theInU,
+                                     const bool                       theAfter)
+{
+  double aU1, aU2, aV1, aV2;
+  theSurface->Bounds(aU1, aU2, aV1, aV2);
+  double aMinSpeed = RealLast();
+  for (int i = 0; i <= 20; ++i)
+  {
+    gp_Pnt aP;
+    gp_Vec aDU, aDV;
+    if (theInU)
+    {
+      theSurface->D1(theAfter ? aU2 : aU1, aV1 + (aV2 - aV1) * i / 20., aP, aDU, aDV);
+      aMinSpeed = std::min(aMinSpeed, aDU.Magnitude());
+    }
+    else
+    {
+      theSurface->D1(aU1 + (aU2 - aU1) * i / 20., theAfter ? aV2 : aV1, aP, aDU, aDV);
+      aMinSpeed = std::min(aMinSpeed, aDV.Magnitude());
+    }
+  }
+  return aMinSpeed > gp::Resolution() ? theLength / aMinSpeed : 0.;
+}
+
+//=======================================================================
+// function : ExtendStraight
+// purpose  : Extends a swept surface past one end of its path direction by
+//            the parameter length <theParam>, continuing every isoline of
+//            that direction along a straight line, its own tangent at that
+//            end. Two parts of a sweep extended this way past a corner meet
+//            in the plane that bisects the corner, which is where a right
+//            corner trims them. Planes, and cylinders and extrusions along
+//            the path, already extend straight and keep their own surface.
+//=======================================================================
+static void ExtendStraight(occ::handle<Geom_BoundedSurface>& theSurface,
+                           const double                      theParam,
+                           const bool                        theInU,
+                           const bool                        theAfter)
+{
+  if (theParam <= 0.)
+  {
+    return;
+  }
+  occ::handle<Geom_RectangularTrimmedSurface> aTrimmed =
+    occ::down_cast<Geom_RectangularTrimmedSurface>(theSurface);
+  if (!aTrimmed.IsNull())
+  {
+    const occ::handle<Geom_Surface>& aBasis = aTrimmed->BasisSurface();
+    if (aBasis->IsKind(STANDARD_TYPE(Geom_Plane))
+        || (!theInU
+            && (aBasis->IsKind(STANDARD_TYPE(Geom_CylindricalSurface))
+                || aBasis->IsKind(STANDARD_TYPE(Geom_SurfaceOfLinearExtrusion)))))
+    {
+      double aU1, aU2, aV1, aV2;
+      aTrimmed->Bounds(aU1, aU2, aV1, aV2);
+      double& aBound = theInU ? (theAfter ? aU2 : aU1) : (theAfter ? aV2 : aV1);
+      aBound += theAfter ? theParam : -theParam;
+      theSurface = new Geom_RectangularTrimmedSurface(aBasis, aU1, aU2, aV1, aV2);
+      return;
+    }
+  }
+
+  occ::handle<Geom_BSplineSurface> aBS = occ::down_cast<Geom_BSplineSurface>(theSurface);
+  if (aBS.IsNull() || aBS->IsURational() || aBS->IsVRational())
+  {
+    const occ::handle<Geom_Surface>& aSurf = theSurface;
+    GeomConvert_ApproxSurface
+      anApprox(aSurf, Precision::Confusion(), GeomAbs_C1, GeomAbs_C1, 14, 14, 16, 1);
+    if (!anApprox.HasResult())
+    {
+      return;
+    }
+    aBS = anApprox.Surface();
+  }
+  else
+  {
+    aBS = occ::down_cast<Geom_BSplineSurface>(aBS->Copy());
+  }
+  if (theInU)
+  {
+    aBS->ExchangeUV();
+  }
+  if (aBS->IsVPeriodic())
+  {
+    aBS->SetVNotPeriodic();
+  }
+
+  const int aDeg    = aBS->VDegree();
+  const int aNbU    = aBS->NbUPoles();
+  const int aNbV    = aBS->NbVPoles();
+  const int aNbKnot = aBS->NbVKnots();
+  if (aNbV < 2)
+  {
+    return;
+  }
+  NCollection_Array1<double> aFlat(1, aNbV + aDeg + 1);
+  aBS->VKnotSequence(aFlat);
+
+  // The derivative across the end, per row of poles: the end pole and its neighbour.
+  const int    anEnd = theAfter ? aNbV : 1;
+  const int    aNext = theAfter ? aNbV - 1 : 2;
+  const double aVEnd = theAfter ? aFlat(aNbV + 1) : aFlat(aDeg + 1);
+  const double aSpan = theAfter ? aVEnd - aFlat(aNbV) : aFlat(aDeg + 2) - aVEnd;
+
+  // The new span is the straight line from the end along that derivative, as a Bezier
+  // span of the same degree; the end pole is shared, so the surface stays C1.
+  NCollection_Array2<gp_Pnt> aPoles(1, aNbU, 1, aNbV + aDeg);
+  for (int i = 1; i <= aNbU; ++i)
+  {
+    const gp_Pnt aP0 = aBS->Pole(i, anEnd);
+    gp_Vec       aD(aBS->Pole(i, aNext), aP0);
+    aD *= aDeg / aSpan;
+    for (int j = 1; j <= aNbV; ++j)
+    {
+      aPoles(i, theAfter ? j : j + aDeg) = aBS->Pole(i, j);
+    }
+    for (int k = 1; k <= aDeg; ++k)
+    {
+      aPoles(i, theAfter ? aNbV + k : aDeg + 1 - k) = aP0.Translated(aD * (theParam * k / aDeg));
+    }
+  }
+  NCollection_Array1<double> aUKnots(1, aBS->NbUKnots()), aVKnots(1, aNbKnot + 1);
+  NCollection_Array1<int>    aUMults(1, aBS->NbUKnots()), aVMults(1, aNbKnot + 1);
+  aBS->UKnots(aUKnots);
+  aBS->UMultiplicities(aUMults);
+  for (int j = 1; j <= aNbKnot; ++j)
+  {
+    aVKnots(theAfter ? j : j + 1) = aBS->VKnot(j);
+    aVMults(theAfter ? j : j + 1) = aBS->VMultiplicity(j);
+  }
+  const int aJunction                   = theAfter ? aNbKnot : 2;
+  const int anOuter                     = theAfter ? aNbKnot + 1 : 1;
+  aVMults(aJunction)                    = aDeg;
+  aVKnots(anOuter)                      = theAfter ? aVEnd + theParam : aVEnd - theParam;
+  aVMults(anOuter)                      = aDeg + 1;
+  occ::handle<Geom_BSplineSurface> aRes = new Geom_BSplineSurface(aPoles,
+                                                                  aUKnots,
+                                                                  aVKnots,
+                                                                  aUMults,
+                                                                  aVMults,
+                                                                  aBS->UDegree(),
+                                                                  aDeg,
+                                                                  aBS->IsUPeriodic(),
+                                                                  false);
+  if (aDeg > 1)
+  {
+    aRes->RemoveVKnot(aJunction, aDeg - 1, Precision::Confusion());
+  }
+  if (theInU)
+  {
+    aRes->ExchangeUV();
+  }
+  theSurface = aRes;
+}
+
 static void ReverseModifiedEdges(
   TopoDS_Wire&                                                  theWire,
   const NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher>& theEmap)
@@ -2326,19 +2557,46 @@ bool BRepFill_Sweep::BuildShell(
       {
         Error = Sweep.ErrorOnSurface();
       }
+    }
 
-      if ((ipath == 1) && (ExtendFirst > 0))
+    // Every face of the part is extended by the same parameter length, so that faces sharing
+    // a longitudinal edge still share it past the end.
+    for (int anEnd = 0; anEnd < 2; ++anEnd)
+    {
+      const bool   isLast  = anEnd == 1;
+      const double aLength = isLast ? ExtendLast : ExtendFirst;
+      if (aLength <= 0. || ipath != (isLast ? NbPath : 1))
       {
-        occ::handle<Geom_BoundedSurface> BndS;
-        BndS = occ::down_cast<Geom_BoundedSurface>(TabS(isec, ipath));
-        GeomLib::ExtendSurfByLength(BndS, ExtendFirst, 1, Sweep.ExchangeUV(), false);
-        TabS(isec, ipath) = BndS;
+        continue;
       }
-      if ((ipath == NbPath) && (ExtendLast > 0))
+      // Straight, where the part's isolines leave its end along the path; else as before, and
+      // the corner is then intersected as before.
+      double aF, aL;
+      gp_Pnt aPnt;
+      gp_Vec aTangent;
+      myLoc->Law(ipath)->GetDomain(aF, aL);
+      myLoc->Law(ipath)->GetCurve()->D1(isLast ? aL : aF, aPnt, aTangent);
+      bool   isAlong = true;
+      double aParam  = 0.;
+      for (isec = 1; isec <= NbLaw; isec++)
       {
-        occ::handle<Geom_BoundedSurface> BndS;
-        BndS = occ::down_cast<Geom_BoundedSurface>(TabS(isec, ipath));
-        GeomLib::ExtendSurfByLength(BndS, ExtendLast, 1, Sweep.ExchangeUV(), true);
+        isAlong = isAlong && EndsAlong(TabS(isec, ipath), ExchUV(isec, ipath), isLast, aTangent);
+        aParam =
+          std::max(aParam,
+                   StraightExtensionParam(TabS(isec, ipath), aLength, ExchUV(isec, ipath), isLast));
+      }
+      for (isec = 1; isec <= NbLaw; isec++)
+      {
+        occ::handle<Geom_BoundedSurface> BndS =
+          occ::down_cast<Geom_BoundedSurface>(TabS(isec, ipath));
+        if (isAlong)
+        {
+          ExtendStraight(BndS, aParam, ExchUV(isec, ipath), isLast);
+        }
+        else
+        {
+          GeomLib::ExtendSurfByLength(BndS, aLength, 1, ExchUV(isec, ipath), isLast);
+        }
         TabS(isec, ipath) = BndS;
       }
     }
@@ -3582,6 +3840,1143 @@ TopoDS_Shape BRepFill_Sweep::Tape(const int Index) const
   return myTapes->Value(Index);
 }
 
+namespace
+{
+// Signed distance of a shape's centre of mass to a plane. A face or edge lying on one side of
+// the plane has its centre on that side too.
+double sideOf(const TopoDS_Shape& theShape, const gp_Pln& thePlane)
+{
+  GProp_GProps aProps;
+  if (theShape.ShapeType() == TopAbs_FACE)
+  {
+    BRepGProp::SurfaceProperties(theShape, aProps);
+  }
+  else
+  {
+    BRepGProp::LinearProperties(theShape, aProps);
+  }
+  return gp_Vec(thePlane.Location(), aProps.CentreOfMass())
+    .Dot(gp_Vec(thePlane.Axis().Direction()));
+}
+
+// The pieces of <theShape> that <theSplitter> kept on the side <theSign> of the plane, or the
+// shape itself when the plane did not cut it.
+bool keptPiece(const BOPAlgo_Splitter& theSplitter,
+               const TopoDS_Shape&     theShape,
+               const gp_Pln&           thePlane,
+               const double            theSign,
+               TopoDS_Shape&           theKept)
+{
+  theKept.Nullify();
+  const NCollection_List<TopoDS_Shape>& aPieces =
+    const_cast<BOPAlgo_Splitter&>(theSplitter).Modified(theShape);
+  if (aPieces.IsEmpty())
+  {
+    if (sideOf(theShape, thePlane) * theSign <= 0.)
+    {
+      return false;
+    }
+    theKept = theShape;
+    return true;
+  }
+  for (const TopoDS_Shape& aPiece : aPieces)
+  {
+    if (sideOf(aPiece, thePlane) * theSign > 0.)
+    {
+      if (!theKept.IsNull())
+      {
+        return false;
+      }
+      theKept = aPiece;
+    }
+  }
+  return !theKept.IsNull();
+}
+
+// The edges of <theFace> that lie in <thePlane>.
+// The piece of <theShape> that <theSplitter> kept on the side of the part's far end: the one
+// holding <theFar> (or a piece of it), the part's section edge at its other end. Without that
+// edge, the piece on the side <theSign> of the plane.
+bool keptFarPiece(const BOPAlgo_Splitter& theSplitter,
+                  const TopoDS_Shape&     theShape,
+                  const TopoDS_Shape&     theFar,
+                  const gp_Pln&           thePlane,
+                  const double            theSign,
+                  TopoDS_Shape&           theKept)
+{
+  if (theFar.IsNull())
+  {
+    return keptPiece(theSplitter, theShape, thePlane, theSign, theKept);
+  }
+  BOPAlgo_Splitter&                     aSplitter = const_cast<BOPAlgo_Splitter&>(theSplitter);
+  const NCollection_List<TopoDS_Shape>& aPieces   = aSplitter.Modified(theShape);
+  if (aPieces.IsEmpty())
+  {
+    theKept = theShape;
+    return true;
+  }
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aFar;
+  aFar.Add(theFar);
+  for (const TopoDS_Shape& anImage : aSplitter.Modified(theFar))
+  {
+    aFar.Add(anImage);
+  }
+  theKept.Nullify();
+  for (const TopoDS_Shape& aPiece : aPieces)
+  {
+    for (TopExp_Explorer anExp(aPiece, theFar.ShapeType()); anExp.More(); anExp.Next())
+    {
+      if (aFar.Contains(anExp.Current()))
+      {
+        if (!theKept.IsNull() && !theKept.IsSame(aPiece))
+        {
+          return false;
+        }
+        theKept = aPiece;
+        break;
+      }
+    }
+  }
+  return !theKept.IsNull();
+}
+
+// Largest distance from points of <theEdge> to the curve of <theOther>.
+double edgeDeviation(const TopoDS_Edge& theEdge, const TopoDS_Edge& theOther)
+{
+  BRepAdaptor_Curve aCurve(theEdge);
+  BRepAdaptor_Curve anOther(theOther);
+  double            aMax = 0.;
+  for (int i = 0; i <= 32; ++i)
+  {
+    const double aT =
+      aCurve.FirstParameter() + (aCurve.LastParameter() - aCurve.FirstParameter()) * i / 32.;
+    const gp_Pnt  aP = aCurve.Value(aT);
+    Extrema_ExtPC anExt(aP, anOther);
+    // The nearest point may be an end of the other edge, which is not an extremum.
+    double aMin = std::min(aP.SquareDistance(anOther.Value(anOther.FirstParameter())),
+                           aP.SquareDistance(anOther.Value(anOther.LastParameter())));
+    if (anExt.IsDone())
+    {
+      for (int j = 1; j <= anExt.NbExt(); ++j)
+      {
+        aMin = std::min(aMin, anExt.SquareDistance(j));
+      }
+    }
+    aMax = std::max(aMax, std::sqrt(aMin));
+  }
+  return aMax;
+}
+
+// The edges of <theFace> that lie on a face of <theTool>.
+void edgesOnTool(const TopoDS_Shape&             theFace,
+                 const TopoDS_Shape&             theTool,
+                 const double                    theTol,
+                 NCollection_List<TopoDS_Shape>& theEdges)
+{
+  NCollection_Sequence<occ::handle<Geom_Surface>> aSurfaces;
+  for (TopExp_Explorer anExp(theTool, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    aSurfaces.Append(BRep_Tool::Surface(TopoDS::Face(anExp.Current())));
+  }
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aSeen;
+  for (TopExp_Explorer anExp(theFace, TopAbs_EDGE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Edge& anEdge = TopoDS::Edge(anExp.Current());
+    if (BRep_Tool::Degenerated(anEdge) || !aSeen.Add(anEdge))
+    {
+      continue;
+    }
+    BRepAdaptor_Curve aCurve(anEdge);
+    for (const occ::handle<Geom_Surface>& aSurf : aSurfaces)
+    {
+      bool isOn = true;
+      for (int i = 0; i <= 8 && isOn; ++i)
+      {
+        const double aT =
+          aCurve.FirstParameter() + (aCurve.LastParameter() - aCurve.FirstParameter()) * i / 8.;
+        GeomAPI_ProjectPointOnSurf aProj(aCurve.Value(aT), aSurf);
+        isOn = aProj.NbPoints() > 0 && aProj.LowerDistance() <= theTol;
+      }
+      if (isOn)
+      {
+        theEdges.Append(anEdge);
+        break;
+      }
+    }
+  }
+}
+
+// The section of <theFace> by <thePlane>, as one curve with its range: the face's surface met by
+// the plane, kept within the face where that curve is unbounded (a plane face).
+bool faceSection(const TopoDS_Face&       theFace,
+                 const gp_Pln&            thePlane,
+                 const double             theTol,
+                 occ::handle<Geom_Curve>& theCurve,
+                 double&                  theFirst,
+                 double&                  theLast)
+{
+  GeomAPI_IntSS anInt(BRep_Tool::Surface(theFace), new Geom_Plane(thePlane), theTol);
+  if (!anInt.IsDone() || anInt.NbLines() != 1)
+  {
+    return false;
+  }
+  theCurve = anInt.Line(1);
+  theFirst = theCurve->FirstParameter();
+  theLast  = theCurve->LastParameter();
+  if (!Precision::IsInfinite(theFirst) && !Precision::IsInfinite(theLast))
+  {
+    return true;
+  }
+  // The part of the line inside the face: the parameters of the face's boundary met by it.
+  BRepAlgoAPI_Section aSection(theFace, new Geom_Plane(thePlane));
+  if (!aSection.IsDone())
+  {
+    return false;
+  }
+  theFirst = RealLast();
+  theLast  = RealFirst();
+  for (TopExp_Explorer anExp(aSection.Shape(), TopAbs_VERTEX); anExp.More(); anExp.Next())
+  {
+    GeomAPI_ProjectPointOnCurve aProj(BRep_Tool::Pnt(TopoDS::Vertex(anExp.Current())), theCurve);
+    if (aProj.NbPoints() > 0)
+    {
+      theFirst = std::min(theFirst, aProj.LowerDistanceParameter());
+      theLast  = std::max(theLast, aProj.LowerDistanceParameter());
+    }
+  }
+  return theFirst < theLast;
+}
+
+// True when <theFace> runs straight along <theDir> from the corner for <theLength>: points of
+// its section at the corner, moved that far along <theDir>, stay on its surface.
+bool isStraightAlong(const TopoDS_Face& theFace,
+                     const gp_Pln&      theSection,
+                     const gp_Dir&      theDir,
+                     const double       theLength,
+                     const double       theTol)
+{
+  occ::handle<Geom_Curve> aC;
+  double                  aF, aL;
+  if (!faceSection(theFace, theSection, theTol, aC, aF, aL))
+  {
+    return false;
+  }
+  const occ::handle<Geom_Surface> aSurf = BRep_Tool::Surface(theFace);
+  for (int k = 0; k <= 8; ++k)
+  {
+    const gp_Pnt aP = aC->Value(aF + (aL - aF) * k / 8.);
+    for (const double aS : {0.5 * theLength, theLength})
+    {
+      GeomAPI_ProjectPointOnSurf aProj(aP.Translated(gp_Vec(theDir) * aS), aSurf);
+      if (aProj.NbPoints() == 0 || aProj.LowerDistance() > Precision::Confusion())
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A curve along which a part runs from its section at the corner: a line along <theDir> where
+// the part is straight there, or else the part's isoline in the direction of the path through
+// <thePoint> of its face <theFace>. <theOrigin> is the curve's parameter at <thePoint>, and
+// <theSign> 1 or -1 as its parameter grows along <theDir> or against it.
+bool railThrough(const TopoDS_Face&       theFace,
+                 const gp_Pnt&            thePoint,
+                 const gp_Dir&            theDir,
+                 const bool               isLine,
+                 occ::handle<Geom_Curve>& theRail,
+                 double&                  theOrigin,
+                 double&                  theSign)
+{
+  if (isLine)
+  {
+    theRail   = new Geom_Line(thePoint, theDir);
+    theOrigin = 0.;
+    theSign   = 1.;
+    return true;
+  }
+  const occ::handle<Geom_Surface> aSurf = BRep_Tool::Surface(theFace);
+  GeomAPI_ProjectPointOnSurf      aProj(thePoint, aSurf);
+  if (aProj.NbPoints() == 0 || aProj.LowerDistance() > Precision::Confusion())
+  {
+    return false;
+  }
+  double aU, aV;
+  aProj.LowerDistanceParameters(aU, aV);
+  gp_Pnt aP;
+  gp_Vec aDU, aDV;
+  aSurf->D1(aU, aV, aP, aDU, aDV);
+  const double aCosU =
+    aDU.Magnitude() > gp::Resolution() ? aDU.Normalized().Dot(gp_Vec(theDir)) : 0.;
+  const double aCosV =
+    aDV.Magnitude() > gp::Resolution() ? aDV.Normalized().Dot(gp_Vec(theDir)) : 0.;
+  // The path runs along the parameter whose derivative follows its direction.
+  if (std::abs(aCosU) >= std::abs(aCosV))
+  {
+    theRail   = aSurf->VIso(aV);
+    theOrigin = aU;
+    theSign   = aCosU < 0. ? -1. : 1.;
+  }
+  else
+  {
+    theRail   = aSurf->UIso(aU);
+    theOrigin = aV;
+    theSign   = aCosV < 0. ? -1. : 1.;
+  }
+  return !theRail.IsNull();
+}
+
+// Where <theRail> meets <theFace>: of its intersections within <theReach> of the rail's point
+// at <theOrigin>, the one nearest to the bisecting plane <thePlane> (where both parts are
+// straight it lies in that plane; a rail crossing the other part also meets it on the far side),
+// if the rail is not near tangent to the face there. <theParam> is set to the distance along
+// the rail from its point, signed by <theSign>.
+bool railHit(const occ::handle<Geom_Curve>& theRail,
+             const double                   theOrigin,
+             const double                   theSign,
+             const TopoDS_Face&             theFace,
+             const gp_Pln&                  thePlane,
+             const double                   theReach,
+             const double                   theMinSin,
+             gp_Pnt&                        theHit,
+             double&                        theParam)
+{
+  const occ::handle<Geom_Surface> aSurf = BRep_Tool::Surface(theFace);
+  GeomAPI_IntCS                   anInt(theRail, aSurf);
+  if (!anInt.IsDone())
+  {
+    return false;
+  }
+  const gp_Pnt anOrigin = theRail->Value(theOrigin);
+  double       aBest    = RealLast();
+  bool         isHit    = false;
+  for (int i = 1; i <= anInt.NbPoints(); ++i)
+  {
+    double aU, aV, aW;
+    anInt.Parameters(i, aU, aV, aW);
+    const gp_Pnt aP = anInt.Point(i);
+    if (anOrigin.Distance(aP) >= theReach || thePlane.Distance(aP) >= aBest)
+    {
+      continue;
+    }
+    BRepClass_FaceClassifier aClass(theFace, gp_Pnt2d(aU, aV), Precision::PConfusion());
+    if (aClass.State() == TopAbs_OUT)
+    {
+      continue;
+    }
+    gp_Pnt aS;
+    gp_Vec aDU, aDV, aT;
+    aSurf->D1(aU, aV, aS, aDU, aDV);
+    theRail->D1(aW, aS, aT);
+    const gp_Vec aN = aDU.Crossed(aDV);
+    if (aN.Magnitude() < gp::Resolution() || aT.Magnitude() < gp::Resolution()
+        || std::abs(aN.Normalized().Dot(aT.Normalized())) < theMinSin)
+    {
+      continue;
+    }
+    aBest    = thePlane.Distance(aP);
+    theHit   = aP;
+    theParam = theSign * (aW - theOrigin) >= 0. ? anOrigin.Distance(aP) : -anOrigin.Distance(aP);
+    isHit    = true;
+  }
+  return isHit;
+}
+
+// A curve through <thePoints>, interpolated.
+occ::handle<Geom_BSplineCurve> curveThrough(const NCollection_Sequence<gp_Pnt>& thePoints)
+{
+  occ::handle<NCollection_HArray1<gp_Pnt>> aPnts =
+    new NCollection_HArray1<gp_Pnt>(1, thePoints.Length());
+  for (int i = 1; i <= thePoints.Length(); ++i)
+  {
+    aPnts->SetValue(i, thePoints(i));
+  }
+  GeomAPI_Interpolate anInterp(aPnts, false, Precision::Confusion());
+  anInterp.Perform();
+  return anInterp.IsDone() ? anInterp.Curve() : occ::handle<Geom_BSplineCurve>();
+}
+
+// The points, for one section edge, where rails of one part (see railThrough) meet the other
+// part. A point counts only where it lies, along its rail, on the side of the section that
+// <theAlong> gives (1 ahead along <theDir>, -1 behind, 0 either), and on the side of the other
+// part's section plane, normal <theOtherDir>, that <theAcross> gives: the rail and the other
+// part each run there as the point needs (the part itself, or its straight extension). The
+// points come in pieces between the section's points on the binormal, where the parts touch; a
+// piece is valid when every rail of it met the other part so.
+struct CornerPiece
+{
+  NCollection_Sequence<gp_Pnt> Points;
+  bool                         IsValid = true;
+};
+
+bool rowPieces(const occ::handle<NCollection_HArray2<TopoDS_Shape>>& theFaces,
+               const int                                             theRow,
+               const int                                             theRailCol,
+               const gp_Dir&                                         theDir,
+               const bool                                            isLine,
+               const int                                             theAlong,
+               const gp_Dir&                                         theOtherDir,
+               const int                                             theAcross,
+               const gp_Pln&                                         thePlane,
+               const gp_Dir&                                         theBinormal,
+               const double                                          theReach,
+               const double                                          theMinSin,
+               const double                                          theTol,
+               NCollection_Sequence<CornerPiece>&                    thePieces)
+{
+  const gp_Pnt            aCorner = thePlane.Location();
+  const int               anOther = 3 - theRailCol;
+  const int               aRow1 = theFaces->LowerRow(), aRow2 = theFaces->UpperRow();
+  const TopoDS_Face&      aFaceS      = TopoDS::Face(theFaces->Value(theRow, theRailCol));
+  const TopoDS_Face&      aFaceC      = TopoDS::Face(theFaces->Value(theRow, anOther));
+  const bool              isPlaneFace = BRepAdaptor_Surface(aFaceS).GetType() == GeomAbs_Plane;
+  occ::handle<Geom_Curve> aSec;
+  double                  aF, aL;
+  if (!faceSection(aFaceS, gp_Pln(aCorner, theDir), Precision::Confusion(), aSec, aF, aL))
+  {
+    return false;
+  }
+  const bool isClosed = aSec->Value(aF).Distance(aSec->Value(aL)) <= theTol;
+  // In the section plane, across the binormal: its sign changes at the touching points.
+  const gp_Dir anAcross(gp_Vec(theDir).Crossed(gp_Vec(theBinormal)));
+  const auto   anAcrossAt = [&](const double theT) {
+    return gp_Vec(aCorner, aSec->Value(theT)).Dot(gp_Vec(anAcross));
+  };
+  const int                    aNb = 96;
+  NCollection_Sequence<gp_Pnt> aPoints;
+  // 0: a rail met the other part where the point needs, 1: elsewhere, 2: a touching point.
+  NCollection_Sequence<int> aKinds;
+  double                    aPrevT = aF, aPrevS = anAcrossAt(aF);
+  if (isClosed && std::abs(aPrevS) <= Precision::Confusion())
+  {
+    // A touching point at the section's start, where no sign change shows it.
+    aPoints.Append(aSec->Value(aF));
+    aKinds.Append(2);
+  }
+  for (int k = 0; k <= aNb; ++k)
+  {
+    const double aT = aF + (aL - aF) * k / aNb;
+    const double aS = anAcrossAt(aT);
+    if (k > 0 && (aPrevS < 0.) != (aS < 0.))
+    {
+      double aLo = aPrevT, aHi = aT, aSLo = aPrevS;
+      for (int it = 0; it < 60; ++it)
+      {
+        const double aMid  = 0.5 * (aLo + aHi);
+        const double aSMid = anAcrossAt(aMid);
+        if ((aSMid < 0.) == (aSLo < 0.))
+        {
+          aLo  = aMid;
+          aSLo = aSMid;
+        }
+        else
+        {
+          aHi = aMid;
+        }
+      }
+      // A touching point at the start of a closed section is found again at its end.
+      const gp_Pnt aTouch = aSec->Value(0.5 * (aLo + aHi));
+      bool         isNew  = true;
+      for (int i = 1; i <= aPoints.Length() && isNew; ++i)
+      {
+        isNew = aKinds(i) != 2 || aPoints(i).Distance(aTouch) > Precision::Confusion();
+      }
+      if (isNew)
+      {
+        aPoints.Append(aTouch);
+        aKinds.Append(2);
+      }
+    }
+    aPrevT = aT;
+    aPrevS = aS;
+    if (isClosed && k == aNb)
+    {
+      continue;
+    }
+    const gp_Pnt aQ    = aSec->Value(aT);
+    const bool   isEnd = !isClosed && (k == 0 || k == aNb);
+    // A plane face of a curved part has no isoline along the path: its rails are those of the
+    // faces next to it, at its section vertices.
+    if (!isLine && isPlaneFace && !isEnd)
+    {
+      continue;
+    }
+    // The rails through the point, and the faces of the other part they may meet. A section
+    // vertex lies on the next faces too: a rail running in the other part's face (two plane
+    // faces in one plane, on either side of the corner) meets it there through those.
+    NCollection_Sequence<TopoDS_Face> aRailFaces, aHitFaces;
+    aHitFaces.Append(aFaceC);
+    if (isEnd)
+    {
+      for (int jj = aRow1; jj <= aRow2; ++jj)
+      {
+        if (jj != theRow)
+        {
+          aHitFaces.Append(TopoDS::Face(theFaces->Value(jj, anOther)));
+        }
+      }
+    }
+    if (isLine || !isPlaneFace)
+    {
+      aRailFaces.Append(aFaceS);
+    }
+    if (isEnd && !isLine)
+    {
+      for (int jj = aRow1; jj <= aRow2; ++jj)
+      {
+        const TopoDS_Face& aNext = TopoDS::Face(theFaces->Value(jj, theRailCol));
+        if (jj == theRow || BRepAdaptor_Surface(aNext).GetType() == GeomAbs_Plane)
+        {
+          continue;
+        }
+        GeomAPI_ProjectPointOnSurf aProj(aQ, BRep_Tool::Surface(aNext));
+        if (aProj.NbPoints() > 0 && aProj.LowerDistance() <= Precision::Confusion())
+        {
+          aRailFaces.Append(aNext);
+        }
+      }
+    }
+    gp_Pnt aHit;
+    double aW    = 0.;
+    bool   isHit = false;
+    double aBest = RealLast();
+    for (const TopoDS_Face& aRailFace : aRailFaces)
+    {
+      occ::handle<Geom_Curve> aRail;
+      double                  anOrigin = 0., aSign = 1.;
+      if (!railThrough(aRailFace, aQ, theDir, isLine, aRail, anOrigin, aSign))
+      {
+        continue;
+      }
+      for (int i = 1; i <= aHitFaces.Length(); ++i)
+      {
+        gp_Pnt aP;
+        double aPW = 0.;
+        if (railHit(aRail,
+                    anOrigin,
+                    aSign,
+                    aHitFaces(i),
+                    thePlane,
+                    2. * theReach,
+                    theMinSin,
+                    aP,
+                    aPW)
+            && thePlane.Distance(aP) < aBest)
+        {
+          aBest = thePlane.Distance(aP);
+          aHit  = aP;
+          aW    = aPW;
+          isHit = true;
+        }
+        // The point's own face first; the next faces only where it meets nothing.
+        if (isHit && i == 1)
+        {
+          break;
+        }
+      }
+    }
+    if (isHit && !aPoints.IsEmpty() && aPoints.Last().Distance(aHit) <= Precision::Confusion())
+    {
+      // The touching point just found.
+      isHit = false;
+    }
+    if (isHit)
+    {
+      aPoints.Append(aHit);
+      const double anOn = gp_Vec(aCorner, aHit).Dot(gp_Vec(theOtherDir));
+      aKinds.Append(theAlong * aW >= -Precision::Confusion()
+                        && theAcross * anOn >= -Precision::Confusion()
+                      ? 0
+                      : 1);
+    }
+  }
+  // Pieces between the touching points. On a closed section the points before the first
+  // touching point continue the last piece.
+  NCollection_Sequence<CornerPiece> aPieces;
+  CornerPiece                       aLead, aCurrent;
+  bool                              isLead = true;
+  for (int i = 1; i <= aPoints.Length(); ++i)
+  {
+    CornerPiece& aPiece = isLead ? aLead : aCurrent;
+    aPiece.Points.Append(aPoints(i));
+    if (aKinds(i) == 1)
+    {
+      aPiece.IsValid = false;
+    }
+    if (aKinds(i) == 2)
+    {
+      if (!isLead && aCurrent.Points.Length() > 1)
+      {
+        aPieces.Append(aCurrent);
+      }
+      isLead   = false;
+      aCurrent = CornerPiece();
+      aCurrent.Points.Append(aPoints(i));
+    }
+  }
+  if (isLead)
+  {
+    // No touching point: the whole section is one piece.
+    aCurrent = aLead;
+  }
+  else if (isClosed)
+  {
+    // The lead's first point is not a touching point; its last is the first touching point.
+    for (const gp_Pnt& aP : aLead.Points)
+    {
+      aCurrent.Points.Append(aP);
+    }
+    aCurrent.IsValid = aCurrent.IsValid && aLead.IsValid;
+  }
+  else if (aLead.Points.Length() > 1)
+  {
+    aPieces.Prepend(aLead);
+  }
+  if (aCurrent.Points.Length() > 1)
+  {
+    aPieces.Append(aCurrent);
+  }
+  thePieces.Append(aPieces);
+  return true;
+}
+
+TopoDS_Shape cornerToolOrThrow(const occ::handle<NCollection_HArray2<TopoDS_Shape>>& theFaces,
+                               const gp_Pln&                                         thePlane,
+                               const gp_Dir&                                         theT1,
+                               const gp_Dir&                                         theT2,
+                               const double                                          theReach,
+                               const double                                          theSize,
+                               const double                                          theTol,
+                               int&                                                  theSource);
+
+// The tool that trims the two parts of a right corner where they do not meet in the bisecting
+// plane all round, as where a part is curved at the corner. Each part was extended straight past
+// the corner, and the tool holds the curve where the extended parts meet: on the outer side the
+// two extensions (where both parts run straight, in the bisecting plane), on the inner side the
+// parts themselves. Its points are where rails of a part meet the other part (lines where the
+// part runs straight, its isolines where it is curved), and the two points of the section on the
+// corner's binormal, where the parts touch and the rails run tangent. The tool is the bisecting
+// plane where the curve lies in it, and elsewhere ruled faces from the corner outward through
+// the curve, at half to one and a half times the curve's distance from the corner: they cross
+// both parts there. <theSource> is set to the part whose cut edges both parts are to take: a
+// curved one, whose cuts lie on the other's simpler surface. A null shape when the parts meet in
+// the plane all round, or the curve cannot be followed.
+TopoDS_Shape cornerTool(const occ::handle<NCollection_HArray2<TopoDS_Shape>>& theFaces,
+                        const gp_Pln&                                         thePlane,
+                        const gp_Dir&                                         theT1,
+                        const gp_Dir&                                         theT2,
+                        const double                                          theReach,
+                        const double                                          theSize,
+                        const double                                          theTol,
+                        int&                                                  theSource)
+{
+  try
+  {
+    return cornerToolOrThrow(theFaces,
+                             thePlane,
+                             theT1,
+                             theT2,
+                             theReach,
+                             theSize,
+                             theTol,
+                             theSource);
+  }
+  catch (const Standard_Failure&)
+  {
+    return TopoDS_Shape();
+  }
+}
+
+TopoDS_Shape cornerToolOrThrow(const occ::handle<NCollection_HArray2<TopoDS_Shape>>& theFaces,
+                               const gp_Pln&                                         thePlane,
+                               const gp_Dir&                                         theT1,
+                               const gp_Dir&                                         theT2,
+                               const double                                          theReach,
+                               const double                                          theSize,
+                               const double                                          theTol,
+                               int&                                                  theSource)
+{
+  const gp_Pnt aCorner = thePlane.Location();
+  const int    aRow1 = theFaces->LowerRow(), aRow2 = theFaces->UpperRow();
+  const double anAngle = gp_Vec(theT1).Angle(gp_Vec(theT2));
+  // A part straight all through the corner: its lines meet the other part on both sides. Where
+  // the parts meet on the outer side it must be straight that far: up to the section's reach
+  // times the tangent of half the corner's angle.
+  const double aLength   = 1.1 * theReach * std::tan(0.5 * anAngle) + Precision::Confusion();
+  int          aStraight = 0;
+  for (int aCol = 2; aCol >= 1 && aStraight == 0; --aCol)
+  {
+    const gp_Dir aT  = aCol == 2 ? theT2 : theT1;
+    bool         isS = true;
+    for (int ii = aRow1; ii <= aRow2 && isS; ++ii)
+    {
+      // Into the part, away from the corner.
+      isS = isStraightAlong(TopoDS::Face(theFaces->Value(ii, aCol)),
+                            gp_Pln(aCorner, aT),
+                            aCol == 2 ? aT : aT.Reversed(),
+                            aLength,
+                            theTol);
+    }
+    if (isS)
+    {
+      aStraight = aCol;
+    }
+  }
+  theSource = aStraight == 0 ? 1 : 3 - aStraight;
+  // The rails run as close to tangent to the other part as the corner is sharp; near the
+  // touching points, closer still, where the points are known.
+  const double aMinSin = 0.05 * std::sin(anAngle);
+  const gp_Dir aBinormal(gp_Vec(theT1).Crossed(gp_Vec(theT2)));
+
+  BRep_Builder    aBB;
+  TopoDS_Compound aTool;
+  aBB.MakeCompound(aTool);
+  gp_Vec anOuter;
+  bool   isRuled = false;
+  for (int ii = aRow1; ii <= aRow2; ++ii)
+  {
+    NCollection_Sequence<CornerPiece> aPieces;
+    if (aStraight != 0)
+    {
+      // The straight part's lines, both ways.
+      const gp_Dir aDir   = aStraight == 2 ? theT2 : theT1;
+      const gp_Dir anODir = aStraight == 2 ? theT1 : theT2;
+      if (!rowPieces(theFaces,
+                     ii,
+                     aStraight,
+                     aDir,
+                     true,
+                     0,
+                     anODir,
+                     0,
+                     thePlane,
+                     aBinormal,
+                     theReach,
+                     aMinSin,
+                     theTol,
+                     aPieces))
+      {
+        return TopoDS_Shape();
+      }
+    }
+    // Both parts curved. On the outer side the first part's extension (lines ahead of its end)
+    // meets the second part's (behind its start); on the inner side the second part's isolines
+    // meet the first part itself (behind its end).
+    else if (!rowPieces(theFaces,
+                        ii,
+                        1,
+                        theT1,
+                        true,
+                        1,
+                        theT2,
+                        -1,
+                        thePlane,
+                        aBinormal,
+                        theReach,
+                        aMinSin,
+                        theTol,
+                        aPieces)
+             || !rowPieces(theFaces,
+                           ii,
+                           2,
+                           theT2,
+                           false,
+                           1,
+                           theT1,
+                           -1,
+                           thePlane,
+                           aBinormal,
+                           theReach,
+                           aMinSin,
+                           theTol,
+                           aPieces))
+    {
+      return TopoDS_Shape();
+    }
+    for (const CornerPiece& aPiece : aPieces)
+    {
+      if (!aPiece.IsValid)
+      {
+        continue;
+      }
+      bool isPlanar = true;
+      for (int i = 1; i <= aPiece.Points.Length() && isPlanar; ++i)
+      {
+        isPlanar = thePlane.Distance(aPiece.Points(i)) <= Precision::Confusion();
+      }
+      if (isPlanar)
+      {
+        anOuter = gp_Vec(aCorner, aPiece.Points(1 + aPiece.Points.Length() / 2));
+        continue;
+      }
+      NCollection_Sequence<gp_Pnt> aNear, aFar;
+      for (const gp_Pnt& aP : aPiece.Points)
+      {
+        const gp_Vec aV(aCorner, aP);
+        aNear.Append(aCorner.Translated(aV * 0.5));
+        aFar.Append(aCorner.Translated(aV * 1.5));
+      }
+      const occ::handle<Geom_BSplineCurve> aC1 = curveThrough(aNear);
+      const occ::handle<Geom_BSplineCurve> aC2 = curveThrough(aFar);
+      if (aC1.IsNull() || aC2.IsNull())
+      {
+        return TopoDS_Shape();
+      }
+      BRepLib_MakeFace aFace(GeomFill::Surface(aC1, aC2), Precision::Confusion());
+      if (!aFace.IsDone())
+      {
+        return TopoDS_Shape();
+      }
+      aBB.Add(aTool, aFace.Face());
+      isRuled = true;
+    }
+  }
+  if (!isRuled)
+  {
+    // The parts meet in the bisecting plane all round.
+    return TopoDS_Shape();
+  }
+  if (anOuter.Magnitude() > gp::Resolution())
+  {
+    // The bisecting plane on the side of the line through the corner along the binormal where
+    // the parts meet in it.
+    gp_Vec anOut = anOuter - aBinormal.XYZ().Dot(anOuter.XYZ()) * gp_Vec(aBinormal);
+    if (anOut.Magnitude() < gp::Resolution())
+    {
+      return TopoDS_Shape();
+    }
+    const gp_Ax3 anAx(aCorner, thePlane.Axis().Direction(), gp_Dir(anOut));
+    aBB.Add(aTool, BRepLib_MakeFace(gp_Pln(anAx), 0., theSize, -theSize, theSize).Face());
+  }
+  return aTool;
+}
+} // namespace
+
+//=======================================================================
+// function : TrimRightCorner
+// purpose  : Trims the two parts of a sweep that meet at a right corner
+//            where they meet. Each part was extended straight past the
+//            corner, and both are cut by one tool through the curve where
+//            the extended parts meet: the plane that bisects the corner
+//            where both run straight, and the tool of cornerTool where a
+//            part is curved. Both cuts are then the same curve, and one
+//            part's cut edges become the corner edges of both. The parts are
+//            cut one at a time: intersecting them with each other is
+//            degenerate, as two equal pipes touch at the corner.
+//            <theT1> and <theT2> are the path's directions before and after
+//            the corner, <theAngle> the corner's angle, and <theFar1> and
+//            <theFar2> the indices in <theVEdges> of the parts' far ends.
+//            <theFaces> and <theUEdges> hold the parts in columns 1 and 2;
+//            <theHist> maps each face, longitudinal edge and corner edge
+//            (of <theVEdges> at <theIndex>) to what replaces it. False when
+//            the corner is too sharp, or the cuts of the two parts differ
+//            by more than <theTol>.
+//=======================================================================
+static bool TrimRightCorner(
+  const occ::handle<NCollection_HArray2<TopoDS_Shape>>&                     theFaces,
+  const occ::handle<NCollection_HArray2<TopoDS_Shape>>&                     theUEdges,
+  const occ::handle<NCollection_HArray2<TopoDS_Shape>>&                     theVEdges,
+  const int                                                                 theIndex,
+  const int                                                                 theFar1,
+  const int                                                                 theFar2,
+  const gp_Pln&                                                             thePlane,
+  const gp_Dir&                                                             theT1,
+  const gp_Dir&                                                             theT2,
+  const double                                                              theAngle,
+  const double                                                              theTol,
+  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>& theHist)
+{
+  theHist.Clear();
+  const int aRow1 = theFaces->LowerRow(), aRow2 = theFaces->UpperRow();
+
+  // The tool reaches as far as the section around the path, stretched by the mitre, and no
+  // further: away from the corner the parts may cross the plane again (an arc turning back past
+  // it).
+  const gp_Lin aPath(thePlane.Location(), theT2);
+  double       aReach = 0.;
+  for (int ii = aRow1; ii <= aRow2; ++ii)
+  {
+    const TopoDS_Shape& aV = theVEdges->Value(ii, theIndex);
+    if (aV.IsNull())
+    {
+      continue;
+    }
+    BRepAdaptor_Curve aCurve(TopoDS::Edge(aV));
+    for (int i = 0; i <= 16; ++i)
+    {
+      const double aT =
+        aCurve.FirstParameter() + (aCurve.LastParameter() - aCurve.FirstParameter()) * i / 16.;
+      aReach = std::max(aReach, aPath.Distance(aCurve.Value(aT)));
+    }
+  }
+  // The parts' own sections at the corner, each normal to its part's direction there.
+  for (int aCol = 1; aCol <= 2; ++aCol)
+  {
+    const gp_Pln aSection(thePlane.Location(), aCol == 1 ? theT1 : theT2);
+    for (int ii = aRow1; ii <= aRow2; ++ii)
+    {
+      occ::handle<Geom_Curve> aCurve;
+      double                  aFirst, aLast;
+      if (!faceSection(TopoDS::Face(theFaces->Value(ii, aCol)),
+                       aSection,
+                       Precision::Confusion(),
+                       aCurve,
+                       aFirst,
+                       aLast))
+      {
+        continue;
+      }
+      for (int i = 0; i <= 16; ++i)
+      {
+        aReach = std::max(
+          aReach,
+          thePlane.Location().Distance(aCurve->Value(aFirst + (aLast - aFirst) * i / 16.)));
+      }
+    }
+  }
+  const double aCos = std::cos(0.5 * theAngle);
+  if (aReach <= 0. || aCos < 0.1)
+  {
+    return false;
+  }
+  const double aSize = 1.5 * aReach / aCos;
+  // Each part runs on straight past the corner, as far as the parts meet on the outer side;
+  // a part extended otherwise is intersected as before.
+  const double aRunOn = 1.1 * aReach * std::tan(0.5 * theAngle) + Precision::Confusion();
+  for (int ii = aRow1; ii <= aRow2; ++ii)
+  {
+    if (!isStraightAlong(TopoDS::Face(theFaces->Value(ii, 1)),
+                         gp_Pln(thePlane.Location(), theT1),
+                         theT1,
+                         aRunOn,
+                         theTol)
+        || !isStraightAlong(TopoDS::Face(theFaces->Value(ii, 2)),
+                            gp_Pln(thePlane.Location(), theT2),
+                            theT2.Reversed(),
+                            aRunOn,
+                            theTol))
+    {
+      return false;
+    }
+  }
+  // Where a part is curved at the corner the parts meet off the plane on one side. The part
+  // whose cut edges both parts take: a curved one, where there is one, as its cuts come from its
+  // own surface and lie on the straight part's simpler one.
+  int          aSrc     = 1;
+  TopoDS_Shape aTool    = cornerTool(theFaces, thePlane, theT1, theT2, aReach, aSize, theTol, aSrc);
+  const bool   isPlanar = aTool.IsNull();
+  if (isPlanar)
+  {
+    aTool = BRepLib_MakeFace(thePlane, -aSize, aSize, -aSize, aSize).Face();
+  }
+
+  NCollection_Array2<TopoDS_Shape>                   aKeptFaces(aRow1, aRow2, 1, 2);
+  NCollection_Array2<NCollection_List<TopoDS_Shape>> aCuts(aRow1, aRow2, 1, 2);
+  NCollection_Array2<TopoDS_Shape> aKeptU(theUEdges->LowerRow(), theUEdges->UpperRow(), 1, 2);
+  for (int aCol = 1; aCol <= 2; ++aCol)
+  {
+    const double aSign = aCol == 1 ? -1. : 1.;
+    TopoDS_Shell aShell;
+    BRep_Builder aBB;
+    aBB.MakeShell(aShell);
+    for (int ii = aRow1; ii <= aRow2; ++ii)
+    {
+      aBB.Add(aShell, theFaces->Value(ii, aCol));
+    }
+    BOPAlgo_Splitter aSplitter;
+    aSplitter.AddArgument(aShell);
+    aSplitter.AddTool(aTool);
+    aSplitter.SetNonDestructive(true);
+    aSplitter.Perform();
+    if (aSplitter.HasErrors())
+    {
+      return false;
+    }
+    for (int ii = aRow1; ii <= aRow2; ++ii)
+    {
+      TopoDS_Shape aKept;
+      const int    aFarIndex = aCol == 1 ? theFar1 : theFar2;
+      TopoDS_Shape aFar;
+      if (!isPlanar && aFarIndex >= theVEdges->LowerCol() && aFarIndex <= theVEdges->UpperCol())
+      {
+        aFar = theVEdges->Value(ii, aFarIndex);
+      }
+      if (!keptFarPiece(aSplitter, theFaces->Value(ii, aCol), aFar, thePlane, aSign, aKept))
+      {
+        return false;
+      }
+      NCollection_List<TopoDS_Shape> aCut;
+      edgesOnTool(aKept, aTool, theTol, aCut);
+      if (aCut.IsEmpty())
+      {
+        return false;
+      }
+      aKeptFaces(ii, aCol) = aKept;
+      aCuts(ii, aCol)      = aCut;
+    }
+    // The vertices at the part's far end.
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFarVertices;
+    const int aFarIndex = aCol == 1 ? theFar1 : theFar2;
+    if (!isPlanar && aFarIndex >= theVEdges->LowerCol() && aFarIndex <= theVEdges->UpperCol())
+    {
+      for (int ii = aRow1; ii <= aRow2; ++ii)
+      {
+        if (!theVEdges->Value(ii, aFarIndex).IsNull())
+        {
+          TopExp::MapShapes(theVEdges->Value(ii, aFarIndex), TopAbs_VERTEX, aFarVertices);
+        }
+      }
+    }
+    for (int ii = theUEdges->LowerRow(); ii <= theUEdges->UpperRow(); ++ii)
+    {
+      const TopoDS_Shape& anEdge = theUEdges->Value(ii, aCol);
+      if (anEdge.IsNull())
+      {
+        continue;
+      }
+      TopoDS_Shape aFarVertex;
+      for (TopExp_Explorer anExp(anEdge, TopAbs_VERTEX); anExp.More(); anExp.Next())
+      {
+        if (aFarVertices.Contains(anExp.Current()))
+        {
+          aFarVertex = anExp.Current();
+        }
+      }
+      TopoDS_Shape aKept;
+      if (!keptFarPiece(aSplitter, anEdge, aFarVertex, thePlane, aSign, aKept))
+      {
+        return false;
+      }
+      aKeptU(ii, aCol) = aKept;
+    }
+  }
+
+  // The other part takes that part's cut edges and their vertices.
+  const int                      aDst     = 3 - aSrc;
+  occ::handle<BRepTools_ReShape> aReShape = new BRepTools_ReShape();
+  BRep_Builder                   aBB;
+  for (int ii = aRow1; ii <= aRow2; ++ii)
+  {
+    if (aCuts(ii, aSrc).Extent() != aCuts(ii, aDst).Extent())
+    {
+      return false;
+    }
+    for (const TopoDS_Shape& aCutShape1 : aCuts(ii, aSrc))
+    {
+      const TopoDS_Edge& aCut1 = TopoDS::Edge(aCutShape1);
+      // The second part's cut edge that runs along this one.
+      TopoDS_Edge aCut2;
+      double      aDev = RealLast();
+      for (const TopoDS_Shape& aCutShape2 : aCuts(ii, aDst))
+      {
+        const TopoDS_Edge& anEdge = TopoDS::Edge(aCutShape2);
+        const double aD = std::max(edgeDeviation(aCut1, anEdge), edgeDeviation(anEdge, aCut1));
+        if (aD < aDev)
+        {
+          aDev  = aD;
+          aCut2 = anEdge;
+        }
+      }
+      if (aDev > theTol)
+      {
+        return false;
+      }
+      // The pcurve of the first cut on the second part's face.
+      const TopoDS_Face&               aFace2 = TopoDS::Face(aKeptFaces(ii, aDst));
+      TopLoc_Location                  aLoc;
+      const occ::handle<Geom_Surface>& aSurf2 = BRep_Tool::Surface(aFace2, aLoc);
+      double                           aF, aL;
+      occ::handle<Geom_Curve>          aC3d = BRep_Tool::Curve(aCut1, aF, aL);
+      if (aC3d.IsNull())
+      {
+        return false;
+      }
+      aC3d = occ::down_cast<Geom_Curve>(aC3d->Transformed(aLoc.Transformation().Inverted()));
+      occ::handle<Geom2d_Curve> aPC = GeomProjLib::Curve2d(aC3d, aF, aL, aSurf2);
+      if (aPC.IsNull())
+      {
+        return false;
+      }
+      // Orient the first cut as the second one runs.
+      BRepAdaptor_Curve anA1(aCut1), anA2(aCut2);
+      gp_Pnt            aP;
+      gp_Vec            aT1, aT2;
+      anA2.D1(0.5 * (anA2.FirstParameter() + anA2.LastParameter()), aP, aT2);
+      Extrema_ExtPC anExt(aP, anA1);
+      if (!anExt.IsDone() || anExt.NbExt() == 0)
+      {
+        return false;
+      }
+      int aBest = 1;
+      for (int j = 2; j <= anExt.NbExt(); ++j)
+      {
+        if (anExt.SquareDistance(j) < anExt.SquareDistance(aBest))
+        {
+          aBest = j;
+        }
+      }
+      anA1.D1(anExt.Point(aBest).Parameter(), aP, aT1);
+      const bool isSame = aT1.Dot(aT2) > 0.;
+
+      aBB.UpdateEdge(aCut1, aPC, aSurf2, aLoc, std::max(BRep_Tool::Tolerance(aCut1), aDev));
+      BRepLib::SameParameter(aCut1, theTol);
+      TopoDS_Edge aNew = TopoDS::Edge(aCut1.Oriented(TopAbs_FORWARD));
+      if (!isSame)
+      {
+        aNew.Reverse();
+      }
+      aReShape->Replace(aCut2.Oriented(TopAbs_FORWARD), aNew);
+
+      // The cut vertices of the second part, matched by position.
+      TopoDS_Vertex aV1f, aV1l, aV2f, aV2l;
+      TopExp::Vertices(aCut1, aV1f, aV1l);
+      TopExp::Vertices(aCut2, aV2f, aV2l);
+      if (!isSame)
+      {
+        std::swap(aV1f, aV1l);
+      }
+      const TopoDS_Vertex aPairs[2][2] = {{aV2f, aV1f}, {aV2l, aV1l}};
+      for (const auto& aPair : aPairs)
+      {
+        if (aPair[0].IsSame(aPair[1]) || aReShape->IsRecorded(aPair[0]))
+        {
+          continue;
+        }
+        const double aGap = BRep_Tool::Pnt(aPair[0]).Distance(BRep_Tool::Pnt(aPair[1]))
+                            + BRep_Tool::Tolerance(aPair[0]);
+        if (aGap > BRep_Tool::Tolerance(aPair[1]))
+        {
+          aBB.UpdateVertex(aPair[1], aGap);
+        }
+        aReShape->Replace(aPair[0].Oriented(TopAbs_FORWARD), aPair[1].Oriented(TopAbs_FORWARD));
+      }
+    }
+  }
+
+  for (int ii = aRow1; ii <= aRow2; ++ii)
+  {
+    theHist.Bind(theFaces->Value(ii, aSrc), aKeptFaces(ii, aSrc));
+    theHist.Bind(theFaces->Value(ii, aDst), aReShape->Apply(aKeptFaces(ii, aDst)));
+    if (!theVEdges->Value(ii, theIndex).IsNull())
+    {
+      theHist.Bind(theVEdges->Value(ii, theIndex), aCuts(ii, aSrc).First());
+    }
+  }
+  for (int ii = theUEdges->LowerRow(); ii <= theUEdges->UpperRow(); ++ii)
+  {
+    if (!aKeptU(ii, aSrc).IsNull())
+    {
+      theHist.Bind(theUEdges->Value(ii, aSrc), aKeptU(ii, aSrc));
+    }
+    if (!aKeptU(ii, aDst).IsNull())
+    {
+      theHist.Bind(theUEdges->Value(ii, aDst), aReShape->Apply(aKeptU(ii, aDst)));
+    }
+  }
+  return true;
+}
+
 //=================================================================================================
 
 bool BRepFill_Sweep::PerformCorner(const int                                             Index,
@@ -3711,20 +5106,56 @@ bool BRepFill_Sweep::PerformCorner(const int                                    
     }
   }
 
+  // A right corner is cut where its parts, extended straight past it, meet. Other corners, and
+  // right corners too sharp for that, intersect the two parts.
+  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher> aCornerHist;
   BRepFill_TrimShellCorner aTrim(aFaces, Transition, AxeOfBisPlane, anIntersectPointCrossDirection);
-  aTrim.AddBounds(Bounds);
-  aTrim.AddUEdges(aUEdges);
-  aTrim.AddVEdges(myVEdges, Index);
-  aTrim.Perform();
+  const bool               isByTool = TheTransition == BRepFill_Right && !isTangent
+                        && TrimRightCorner(aFaces,
+                                           aUEdges,
+                                           myVEdges,
+                                           Index,
+                                           I1,
+                                           I2 + 1,
+                                           gp_Pln(gp_Ax3(AxeOfBisPlane)),
+                                           gp_Dir(T1),
+                                           gp_Dir(T2),
+                                           T1.Angle(T2),
+                                           myTol3d,
+                                           aCornerHist);
+  bool isTrimmed = isByTool;
+  if (!isByTool)
+  {
+    aTrim.AddBounds(Bounds);
+    aTrim.AddUEdges(aUEdges);
+    aTrim.AddVEdges(myVEdges, Index);
+    aTrim.Perform();
+    isTrimmed = aTrim.IsDone();
+  }
+  const auto aModified = [&](const TopoDS_Shape&             theShape,
+                             NCollection_List<TopoDS_Shape>& theList) {
+    if (isByTool)
+    {
+      theList.Clear();
+      if (aCornerHist.IsBound(theShape))
+      {
+        theList.Append(aCornerHist.Find(theShape));
+      }
+    }
+    else
+    {
+      aTrim.Modified(theShape, theList);
+    }
+  };
 
-  if (aTrim.IsDone())
+  if (isTrimmed)
   {
 
     NCollection_List<TopoDS_Shape> listmodif;
     for (ii = 1; ii <= mySec->NbLaw(); ii++)
     {
       listmodif.Clear();
-      aTrim.Modified(myVEdges->Value(ii, Index), listmodif);
+      aModified(myVEdges->Value(ii, Index), listmodif);
 
       if (listmodif.IsEmpty())
       {
@@ -3746,7 +5177,7 @@ bool BRepFill_Sweep::PerformCorner(const int                                    
 
       for (ii = 1; ii <= mySec->NbLaw(); ii++)
       {
-        aTrim.Modified(myFaces->Value(ii, II), listmodif);
+        aModified(myFaces->Value(ii, II), listmodif);
 
         if (!listmodif.IsEmpty())
         {
@@ -3756,7 +5187,7 @@ bool BRepFill_Sweep::PerformCorner(const int                                    
 
       for (ii = myUEdges->LowerRow(); ii <= myUEdges->UpperRow(); ii++)
       {
-        aTrim.Modified(myUEdges->Value(ii, II), listmodif);
+        aModified(myUEdges->Value(ii, II), listmodif);
 
         if (!listmodif.IsEmpty())
         {
